@@ -221,6 +221,7 @@ namespace RB::Bodies
 			std::array<std::uint32_t, 6>              stat{};  // strokes: painted, no sheet, no uv scale, seam, too big, empty
 			float                                     dumpT = 0.f;
 			bool                                      wantSheet = false;
+			float                                     sheetWait = 0.f;   // all layer slots were taken: try again after this
 			std::uint64_t                             poseFrame = ~0ull;
 			bool                                      poseOK = false;
 			// triangle grid of the posed mesh (nearest-point queries without scanning every triangle)
@@ -756,7 +757,8 @@ namespace RB::Bodies
 
 		void SpawnStreak(Body& b, const V3& p0, const V3& p1, const V3& n, float runWidth)
 		{
-			if (b.decals >= s.maxDecalsPerBody || !g_runTS)
+			// (with the red layer on, streak decals are only a stand-in while a piece has no layer: a few, not 140)
+			if (b.decals >= (s.redSheet ? std::min<std::uint32_t>(s.maxDecalsPerBody, 24) : s.maxDecalsPerBody) || !g_runTS)
 				return;
 			const V3 along = norm(p1 - p0);
 			const float L = len(p1 - p0);
@@ -815,6 +817,7 @@ namespace RB::Bodies
 			int                                 dx0 = kSheetN, dy0 = kSheetN, dx1 = -1, dy1 = -1;
 			bool                                dyn = false;
 			bool                                partLogged = false;
+			bool                                woundTried = false;   // the wound layer is laid the first time a wound gets depth
 			~Sheet()
 			{
 				if (overlay && overlay->parent)
@@ -881,15 +884,22 @@ namespace RB::Bodies
 		// The wound layer: same piece, same bones, drawn after the blood. Its texture's alpha is the wound's
 		// depth (0 = no wound). The game draws it like any see-through layer; our shader takes over the draw
 		// and turns that depth into a real-looking hole or gash.
+		// the wound depth buffer (alpha = depth), dark wound colour underneath
+		void AllocWoundDepth(Sheet& sh)
+		{
+			sh.wnd.assign(std::size_t(kSheetN) * kSheetN * 4, 0);
+			for (std::size_t i = 0; i < sh.wnd.size(); i += 4) { sh.wnd[i] = 40; sh.wnd[i + 1] = 4; sh.wnd[i + 2] = 5; }
+		}
+
 		void CreateWoundLayer(Body& b, Sheet& sh, RE::BSLightingShaderProperty* srcProp, RE::BSLightingShaderMaterialBase* srcMat)
 		{
 			auto* src = b.geom.get();
 			auto* parent = src ? src->parent : nullptr;
 			if (!parent || !s.woundDepth) return;
+			sh.woundTried = true;
 			char wpath[96];
 			std::snprintf(wpath, sizeof(wpath), "textures\\RealBlood\\Masks\\w%02d.dds", sh.slot);
-			sh.wnd.assign(std::size_t(kSheetN) * kSheetN * 4, 0);
-			for (std::size_t i = 0; i < sh.wnd.size(); i += 4) { sh.wnd[i] = 40; sh.wnd[i + 1] = 4; sh.wnd[i + 2] = 5; }
+			if (sh.wnd.empty()) AllocWoundDepth(sh);   // (normally already there, holding the depth written so far)
 			if (!SwapInTexture(wpath, sh.wnd.data(), sh.wholder, sh.wtex, sh.wsrv)) {
 				sh.wnd.clear();
 				Dbg("wound layer: placeholder {} missing", wpath);
@@ -946,6 +956,45 @@ namespace RB::Bodies
 			Dbg("wound layer: laid over '{}' (shader {})", src->name.c_str(), WoundShader::Active() ? "on" : "off - flat dark wounds");
 		}
 
+		// The wound layer is a second copy of the piece drawn with the wound shader. Most pieces only ever carry
+		// blood (stump caps, clothes the runs cross), so the copy is only made once a wound on it gets depth:
+		// a cut-up body drew two copies of every bloody piece, half of them showing nothing.
+		void EnsureWoundLayer(Body& b)
+		{
+			auto* sh = b.sheet.get();
+			if (!sh || sh->wover || sh->woundTried || sh->wnd.empty() || sh->wx1 < sh->wx0 || !b.geom) return;
+			auto* srcProp = netimmerse_cast<RE::BSLightingShaderProperty*>(b.geom->GetGeometryRuntimeData().properties[RE::BSGeometry::States::kEffect].get());
+			auto* srcMat = srcProp ? static_cast<RE::BSLightingShaderMaterialBase*>(srcProp->material) : nullptr;
+			if (!srcProp || !srcMat) { sh->woundTried = true; return; }
+			CreateWoundLayer(b, *sh, srcProp, srcMat);
+		}
+
+		// Blood layers of pieces nobody has bled on for a while: the body's simulation is dropped (it no longer
+		// counts against uMaxBodies) but its layer stays on the piece. A new wound there takes it back.
+		bool g_noSlot = false;   // the last CreateSheet failed only because every layer slot was taken
+		struct Frozen { RE::NiPointer<RE::BSTriShape> geom; std::unique_ptr<Sheet> sheet; float t; };
+		std::unordered_map<RE::BSTriShape*, Frozen> g_frozen;
+
+		// all 48 layer slots are taken: the frozen layer farthest from the player gives its slot up
+		bool FreeFrozenSlot()
+		{
+			if (g_frozen.empty()) return false;
+			V3 me{};
+			if (auto* pc = RE::PlayerCharacter::GetSingleton()) me = P3(pc->GetPosition());
+			auto worst = g_frozen.end();
+			float wd = -1.f;
+			for (auto it = g_frozen.begin(); it != g_frozen.end(); ++it) {
+				auto* g = it->second.geom.get();
+				const float d = g && g->parent ? len(P3(g->worldBound.center) - me) : 1e9f;
+				if (d > wd) { wd = d; worst = it; }
+			}
+			if (worst == g_frozen.end()) return false;
+			Dbg("sheet: all layer slots taken - the blood layer on '{}' ({:.0f} units away) gives its slot up",
+				worst->second.geom ? worst->second.geom->name.c_str() : "?", wd);
+			g_frozen.erase(worst);
+			return true;
+		}
+
 		bool CreateSheet(Body& b)
 		{
 			auto* src = b.geom.get();
@@ -954,10 +1003,15 @@ namespace RB::Bodies
 				return false;
 			const bool dyn = src->AsDynamicTriShape() != nullptr;
 			int slot = -1;
-			for (int i = 0; i < int(g_slotUsed.size()); ++i)
-				if (!g_slotUsed[i]) { slot = i; break; }
-			if (slot < 0)
+			for (int tries = 0; tries < 2 && slot < 0; ++tries) {
+				for (int i = 0; i < int(g_slotUsed.size()); ++i)
+					if (!g_slotUsed[i]) { slot = i; break; }
+				if (slot < 0 && !FreeFrozenSlot()) break;
+			}
+			if (slot < 0) {
+				g_noSlot = true;
 				return false;
+			}
 			auto& srd = src->GetGeometryRuntimeData();
 			auto* srcProp = netimmerse_cast<RE::BSLightingShaderProperty*>(srd.properties[RE::BSGeometry::States::kEffect].get());
 			auto* srcMat = srcProp ? static_cast<RE::BSLightingShaderMaterialBase*>(srcProp->material) : nullptr;
@@ -1096,7 +1150,7 @@ namespace RB::Bodies
 			clone->Update(ud);
 			sh->overlay = keep;
 			sh->dyn = dyn;
-			CreateWoundLayer(b, *sh, srcProp, srcMat);
+			if (s.woundDepth) AllocWoundDepth(*sh);   // (the wound layer itself: EnsureWoundLayer, once a wound has depth)
 			g_slotUsed[slot] = true;
 			b.sheet = std::move(sh);
 			Dbg("sheet: red layer laid over '{}' (mask slot {})", src->name.c_str(), slot);
@@ -1859,7 +1913,14 @@ namespace RB::Bodies
 				} else failed2.insert(tri);
 				return nullptr;
 			}
-			return g_bodies.emplace(tri, std::move(b)).first->second.get();
+			Body* nb = g_bodies.emplace(tri, std::move(b)).first->second.get();
+			if (auto fz = g_frozen.find(tri); fz != g_frozen.end()) {
+				// its blood layer was kept while nobody bled on it: carry on painting into it
+				nb->sheet = std::move(fz->second.sheet);
+				g_frozen.erase(fz);
+				Dbg("sheet: '{}' bleeds again - its kept blood layer is back in use", tri->name.c_str());
+			}
+			return nb;
 		}
 
 		struct FaceHit
@@ -4497,13 +4558,18 @@ namespace RB::Bodies
 		Rng                     g_stumpRng;
 		std::string             g_stumpModel;   // Dismembering Framework's stump spray, if it is installed
 
-		std::unordered_map<std::uint32_t, float> g_lastStump;   // by actor FormID
-		bool StumpTaken(RE::Actor* a)
+		// the same stump seen twice (its bone shrank and its gore piece showed up): within a second and close by.
+		// A different part coming off in the same second (the head, then a calf) is its own stump.
+		struct SeenStump { float t; V3 at; };
+		std::unordered_map<std::uint32_t, std::vector<SeenStump>> g_lastStump;   // by actor FormID
+		bool StumpTaken(RE::Actor* a, const V3& at)
 		{
-			auto& t = g_lastStump[a->GetFormID()];
-			if (g_time - t < 1.f && t > 0.f) return true;
-			t = g_time;
 			if (g_lastStump.size() > 256) g_lastStump.clear();
+			auto& v = g_lastStump[a->GetFormID()];
+			std::erase_if(v, [](const SeenStump& x) { return g_time - x.t > 1.f; });
+			for (auto& x : v)
+				if (len(x.at - at) < 20.f) return true;
+			v.push_back({ g_time, at });
 			return false;
 		}
 
@@ -5049,7 +5115,26 @@ namespace RB::Bodies
 			ctx->at = at;
 			ctx->out = out;
 			ctx->reach = out.z > 0.6f ? 18.f : 14.f;   // the neck once the head is gone sits a little below the head joint
-			int queued = 0;
+			int queued = 0, twins = 0;
+			const std::size_t base = g_stumpJobs.size();
+			// The dismemberment mod adds the same gore pieces again with each cut (under other nodes, in the same
+			// place): one copy each gets the blood, preferably the one already bleeding. Every copy took a blood
+			// layer of its own (a limb cut late in a fight took eight) and the 48 layers ran out.
+			auto queue = [&](int kind, RE::BSTriShape* t) {
+				const std::string_view nm = t->name.c_str() ? t->name.c_str() : "";
+				const V3 c = P3(t->worldBound.center);
+				for (std::size_t i = base; i < g_stumpJobs.size(); ++i) {
+					auto& j = g_stumpJobs[i];
+					auto* o = j.piece.get();
+					if (j.kind != kind || !o || o->worldBound.radius - t->worldBound.radius > 1.f || t->worldBound.radius - o->worldBound.radius > 1.f) continue;
+					if (std::string_view(o->name.c_str() ? o->name.c_str() : "") != nm || len(P3(o->worldBound.center) - c) > 1.f) continue;
+					if (!g_bodies.contains(o) && g_bodies.contains(t)) j.piece = RE::NiPointer<RE::BSTriShape>(t);
+					++twins;
+					return;
+				}
+				g_stumpJobs.push_back({ kind, RE::NiPointer<RE::BSTriShape>(t), ctx });
+				++queued;
+			};
 			// 1) the stump itself: the dismemberment mod's own stump pieces (the neck stump, the cap over the cut)
 			RE::BSVisit::TraverseScenegraphGeometries(root, [&](RE::BSGeometry* g) {
 				auto* t = g ? g->AsTriShape() : nullptr;
@@ -5066,8 +5151,7 @@ namespace RB::Bodies
 				const float d = len(c - at);
 				if (d > t->worldBound.radius + 16.f) return RE::BSVisit::BSVisitControl::kContinue;
 				if (headAway && len(c - headAt) < d) return RE::BSVisit::BSVisitControl::kContinue;   // the severed head's own
-				g_stumpJobs.push_back({ 0, RE::NiPointer<RE::BSTriShape>(t), ctx });
-				++queued;
+				queue(0, t);
 				return RE::BSVisit::BSVisitControl::kContinue;
 			});
 			// 2) the ring where the dismemberment mod's cap meets the skin and clothes
@@ -5086,8 +5170,7 @@ namespace RB::Bodies
 					const int feat = FeatureOf(t);
 					if (feat == 6 || feat == 16 || feat < 0) return RE::BSVisit::BSVisitControl::kContinue;
 					if (len(P3(t->worldBound.center) - ctx->capC) > t->worldBound.radius + ctx->capR + 4.f) return RE::BSVisit::BSVisitControl::kContinue;
-					g_stumpJobs.push_back({ 1, RE::NiPointer<RE::BSTriShape>(t), ctx });
-					++queued;
+					queue(1, t);
 					return RE::BSVisit::BSVisitControl::kContinue;
 				});
 			}
@@ -5104,12 +5187,11 @@ namespace RB::Bodies
 				const int feat = FeatureOf(t);
 				if (feat == 6 || feat == 16 || feat < 0) return RE::BSVisit::BSVisitControl::kContinue;
 				if (len(P3(t->worldBound.center) - at) > t->worldBound.radius + ctx->reach) return RE::BSVisit::BSVisitControl::kContinue;
-				g_stumpJobs.push_back({ 2, RE::NiPointer<RE::BSTriShape>(t), ctx });
-				++queued;
+				queue(2, t);
 				return RE::BSVisit::BSVisitControl::kContinue;
 			});
 			if (g_stumpJobs.size() > 256) g_stumpJobs.erase(g_stumpJobs.begin(), g_stumpJobs.begin() + std::ptrdiff_t(g_stumpJobs.size() - 256));
-			spdlog::info("perf: stump on {} - {} pieces queued in {:.2f} ms", a->GetName(), queued,
+			spdlog::info("perf: stump on {} - {} pieces queued ({} copies of the same piece left out) in {:.2f} ms", a->GetName(), queued, twins,
 				std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 		}
 
@@ -5145,7 +5227,7 @@ namespace RB::Bodies
 					}
 				}
 				if (c.rim.empty()) return;
-				Body* b = GetBody(t);
+				Body* b = GetBody(t, true);
 				if (!b || !PoseOnce(*b)) return;
 				int n = RingAtRim(*b, c.rim, c.capC, c.capR, c.out, 2.5f);
 				if (!n) n = RingAtRim(*b, c.rim, c.capC, c.capR, c.out, 4.f);
@@ -5155,7 +5237,7 @@ namespace RB::Bodies
 			}
 			// kind 2: bleed down from the nearest surface of this piece (skipped once the ring round the cap went on)
 			if (c.rimPainted) return;
-			Body* b = GetBody(t);
+			Body* b = GetBody(t, true);
 			if (!b || !PoseOnce(*b)) return;
 			Body*        best = nullptr;
 			std::int32_t bt = -1;
@@ -5205,7 +5287,8 @@ namespace RB::Bodies
 		void OnBoneStump(RE::Actor* a, int bone)
 		{
 			V3 at, out;
-			if (!StumpPoint(a, bone, at, out) || StumpTaken(a)) return;
+			if (!StumpPoint(a, bone, at, out)) return;
+			if (StumpTaken(a, at)) { Dbg("stump: {} lost '{}' - the same stump as a moment ago", a->GetName(), kLimbBones[bone]); return; }
 			Dbg("stump: {} lost '{}' (bone shrunk by a dismemberment mod), stump {:.0f} up from the feet, spurting", a->GetName(),
 				kLimbBones[bone], at.z - P3(a->GetPosition()).z);
 			SpawnDrops(at, out, out, 18, nullptr, g_stumpRng);   // the dismemberment mod draws the first spray itself
@@ -5253,7 +5336,8 @@ namespace RB::Bodies
 					if (it->second.vis.contains(g.get())) continue;
 					if (!violent) { Dbg("stump: gore piece '{}' showed on {} without a hit - not a dismemberment", g->name.c_str(), a->GetName()); continue; }
 					V3 at, out;
-					if (!StumpPoint(a, 0, at, out, g.get()) || StumpTaken(a)) continue;
+					if (!StumpPoint(a, 0, at, out, g.get())) continue;
+					if (StumpTaken(a, at)) { Dbg("stump: gore piece '{}' on {} - the same stump as a moment ago", g->name.c_str(), a->GetName()); continue; }
 					Dbg("stump: {} got gore piece '{}' (a part came off), stump {:.0f} up from the feet, spurting", a->GetName(), g->name.c_str(),
 						at.z - P3(a->GetPosition()).z);
 					SpawnDrops(at, out, out, 18, nullptr, g_stumpRng);
@@ -5450,8 +5534,11 @@ namespace RB::Bodies
 			spdlog::error("world: simple decal call site not as expected - world blood off");
 		// more room for skin decals per actor (vanilla 25)
 		REL::Relocation<std::uint32_t*> perActor{ REL::ID(359370) };
-		spdlog::info("runs: hooked AddGeometryDecal; uMaxSkinDecalPerActor {} -> {}", *perActor, s.maxSkinDecalsPerActor);
-		*perActor = std::max(*perActor, s.maxSkinDecalsPerActor);
+		// (only without the red layer: skin decals are drawn as extra copies of the piece, and a cut-up body
+		// carrying 150 of them made the game slow down whenever it was in view)
+		const std::uint32_t was = *perActor;
+		if (!s.redSheet) *perActor = std::max(*perActor, s.maxSkinDecalsPerActor);
+		spdlog::info("runs: hooked AddGeometryDecal; uMaxSkinDecalPerActor {} -> {}", was, *perActor);
 	}
 
 	void InstallHitSources()
@@ -5541,8 +5628,8 @@ namespace RB::Bodies
 		struct Prof
 		{
 			using Clock = std::chrono::steady_clock;
-			const char*       name[16]{};
-			double            ms[16]{};
+			const char*       name[24]{};
+			double            ms[24]{};
 			int               n = 0;
 			Clock::time_point t, start, lastFrame;
 			bool              haveLast = false;
@@ -5557,7 +5644,7 @@ namespace RB::Bodies
 				int i = 0;
 				while (i < n && name[i] != nm) ++i;   // the same section again (once per body): added up
 				if (i < n) ms[i] += d;
-				else if (n < 16) { name[n] = nm; ms[n] = d; ++n; }
+				else if (n < 24) { name[n] = nm; ms[n] = d; ++n; }
 				t = now;
 			}
 			void Finish(float dt)
@@ -5579,6 +5666,14 @@ namespace RB::Bodies
 				if (since >= 30.f && frames) {
 					spdlog::info("perf: last {:.0f} s: {} frames, average {:.1f} ms (worst {:.0f}), {} over 40 ms; Real Blood average {:.2f} ms, worst {:.1f} ms",
 						since, frames, sumFrame / frames, maxFrame, slow, sumRB / frames, maxRB);
+					std::size_t layers = 0, wounds = 0, queued = 0;
+					for (auto& [k, bp] : g_bodies) {
+						if (bp->sheet) { ++layers; if (bp->sheet->wover) ++wounds; }
+						queued += bp->pendingSplats.size();
+					}
+					for (auto& [k, f] : g_frozen) if (f.sheet) { ++layers; if (f.sheet->wover) ++wounds; }
+					spdlog::info("perf: drawn now: {} blood layers ({} kept from quiet pieces), {} wound layers, {} drops, {} bodies simulated, {} splats waiting",
+						layers, g_frozen.size(), wounds, g_drops.size(), g_bodies.size(), queued);
 					since = 0.f; frames = slow = 0; sumRB = maxRB = maxFrame = sumFrame = 0;
 				}
 			}
@@ -5638,33 +5733,55 @@ namespace RB::Bodies
 		ProcessStumpBleeds();
 		g_prof.Mark("dismember");
 		std::uint32_t sheetsThisFrame = 0;
-		double        paintSpent = 0.0;   // ms spent painting queued splats this frame, all bodies
+		{
+			// queued splats, a little each frame for all bodies; each frame a different body goes first, so a
+			// body with a long queue (a cut-up corpse) can't keep the next victim's blood waiting
+			static std::uint64_t turn = 0;
+			std::vector<Body*> want;
+			for (auto& [k, bp] : g_bodies)
+				if (bp->sheet && !bp->pendingSplats.empty() && bp->geom && bp->geom->parent) want.push_back(bp.get());
+			double spent = 0.0;
+			const auto tp0 = std::chrono::steady_clock::now();
+			auto elapsed = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count(); };
+			for (std::size_t n = 0; n < want.size() && spent < s.paintBudgetMs; ++n) {
+				Body& b = *want[(n + turn) % want.size()];
+				// (a pose from the last half second is good enough to lay a splat; a fresh one only when older)
+				if ((!b.poseOK || g_frame - b.poseFrame > 30) && !Pose(b)) continue;
+				std::size_t done = 0;
+				while (done < b.pendingSplats.size()) {
+					const auto& sp = b.pendingSplats[done++];
+					PaintSplatNow(b, sp.tri, sp.bc, sp.vel, sp.r);
+					spent = elapsed();
+					if (spent > s.paintBudgetMs) break;
+				}
+				b.pendingSplats.erase(b.pendingSplats.begin(), b.pendingSplats.begin() + std::ptrdiff_t(done));
+			}
+			++turn;
+		}
+		g_prof.Mark("splats");
 		for (auto it = g_bodies.begin(); it != g_bodies.end();) {
 			Body& b = *it->second;
 			b.clock += a_dt;
 			bool live = false;
 			const bool attached = b.geom && b.geom->parent;
-			if (attached && s.redSheet && !b.sheet && !b.sheetFailed && (!b.wounds.empty() || b.wantSheet) && sheetsThisFrame < s.sheetsPerFrame) {
+			if (attached && s.redSheet && !b.sheet && !b.sheetFailed && (!b.wounds.empty() || b.wantSheet) && sheetsThisFrame < s.sheetsPerFrame &&
+			    g_time >= b.sheetWait) {
 				// (one new blood layer a frame: a dismemberment wants several at once, and each makes three textures)
 				++sheetsThisFrame;
 				const auto ts0 = std::chrono::steady_clock::now();
+				g_noSlot = false;
 				b.sheetFailed = !CreateSheet(b);
+				if (b.sheetFailed && g_noSlot) {
+					// (no slot free right now: not a lasting failure, so the piece doesn't go to decals for good)
+					b.sheetFailed = false;
+					b.sheetWait = g_time + 2.f;
+					Dbg("sheet: every layer slot is taken - '{}' waits for one", b.geom->name.c_str());
+				}
 				const double sms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
 				if (sms > 2.0) spdlog::info("perf: blood layer for '{}' took {:.1f} ms", b.geom->name.c_str(), sms);
 				if (b.sheetFailed) Dbg("sheet: none for '{}' - using decals", b.geom->name.c_str());
 			}
 			g_prof.Mark("new layers");
-			if (attached && b.sheet && !b.pendingSplats.empty() && paintSpent < s.paintBudgetMs && Pose(b)) {
-				const auto tp0 = std::chrono::steady_clock::now();
-				std::size_t done = 0;
-				while (done < b.pendingSplats.size()) {
-					const auto& sp = b.pendingSplats[done++];
-					PaintSplatNow(b, sp.tri, sp.bc, sp.vel, sp.r);
-					if (paintSpent + std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count() > s.paintBudgetMs) break;
-				}
-				paintSpent += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
-				b.pendingSplats.erase(b.pendingSplats.begin(), b.pendingSplats.begin() + std::ptrdiff_t(done));
-			}
 			if (b.sheet && !b.pendingCraters.empty()) {
 				auto pc = std::move(b.pendingCraters);
 				b.pendingCraters.clear();
@@ -5678,7 +5795,7 @@ namespace RB::Bodies
 				for (auto& m : b.pending) PaintStroke(b, m.a, m.b, m.w, m.w, m.cut);
 				b.pending.clear();
 			}
-			g_prof.Mark("splats");
+			g_prof.Mark("cuts");
 			bool anyAlive = false;
 			for (auto& w : b.wounds) for (auto& r : w.runs) anyAlive |= r.alive;
 			// (runs are painted into the blood layer, so a pose a few times a second is all they need; bodies take
@@ -5713,18 +5830,30 @@ namespace RB::Bodies
 			g_prof.Mark("runs");
 			if (b.sheet) {
 				SyncDynamic(b);
+				EnsureWoundLayer(b);
 				UploadSheet(b);
 				b.dumpT += a_dt;
 				if (s.dumpSheets && b.dumpT > 15.f) { b.dumpT = 0.f; DumpSheet(b); }
 			}
 			g_prof.Mark("blood layers");
 			b.idle = live ? 0.f : b.idle + a_dt;
-			if (!attached || (b.idle > 10.f && !b.sheet)) {
-				Dbg("body '{}' done: {} wounds, {} streak decals", b.geom ? b.geom->name.c_str() : "?", b.wounds.size(), b.decals);
+			// quiet for 20 s with nothing waiting: the layer is kept on the piece, the simulation is dropped
+			const bool freeze = attached && b.sheet && !b.sheet->dyn && b.idle > 20.f && b.pendingSplats.empty() && b.pending.empty() &&
+			                    b.pendingCuts.empty() && b.pendingCraters.empty() && b.sheet->wx1 < b.sheet->wx0 && b.sheet->dx1 < b.sheet->dx0;
+			if (!attached || (b.idle > 10.f && !b.sheet) || freeze) {
+				Dbg("body '{}' done: {} wounds, {} streak decals{}", b.geom ? b.geom->name.c_str() : "?", b.wounds.size(), b.decals,
+					freeze ? " - its blood layer stays" : "");
+				if (freeze) g_frozen[b.geom.get()] = Frozen{ b.geom, std::move(b.sheet), g_time };
 				it = g_bodies.erase(it);
 			} else
 				++it;
 		}
+		if ((g_frame % 120) == 7)
+			for (auto it = g_frozen.begin(); it != g_frozen.end();) {
+				auto* g = it->second.geom.get();
+				if (!g || !g->parent || !it->second.sheet || !it->second.sheet->overlay || !it->second.sheet->overlay->parent) it = g_frozen.erase(it);
+				else ++it;
+			}
 		DoHops();
 		DoMirrors();
 		g_prof.Mark("hops+mirrors");
