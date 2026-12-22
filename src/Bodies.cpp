@@ -79,6 +79,10 @@ namespace RB::Bodies
 			bool          worldStains = true;     // drops that land on the world leave Real Blood's own stains
 			bool          dismemberSpurts = true; // stumps spurt and bleed when a limb or head comes off
 			float         stainScale = 1.0f;      // size of the world stains
+			float         stainBrightness = 0.45f; // the stain, pool and wall run textures are multiplied by this (1 = as painted)
+			std::uint32_t stainsPerFrame = 4;     // world marks made per frame (the rest wait their turn)
+			bool          replaceWorldBlood = true; // the game's / Sanguine Symphony's floor and wall blood is drawn with our textures
+			bool          monsterBlood = true;    // insects bleed green, Dwarven machines black oil
 		} s;
 
 		void LoadSettings()
@@ -141,8 +145,46 @@ namespace RB::Bodies
 					else if (k == "bWorldStains") s.worldStains = std::stoi(v) != 0;
 					else if (k == "bDismemberSpurts") s.dismemberSpurts = std::stoi(v) != 0;
 					else if (k == "fStainScale") s.stainScale = std::stof(v);
+					else if (k == "fStainBrightness") s.stainBrightness = std::clamp(std::stof(v), 0.f, 2.f);
+					else if (k == "uStainsPerFrame") s.stainsPerFrame = std::max<std::uint32_t>(1, std::stoul(v));
+					else if (k == "bReplaceWorldBlood") s.replaceWorldBlood = std::stoi(v) != 0;
+					else if (k == "bMonsterBlood") s.monsterBlood = std::stoi(v) != 0;
 				} catch (...) {}
 			}
+		}
+
+		// ---- kinds of blood: everything a creature leaks has its colour (the same three Sanguine Symphony has)
+		enum BloodKind : int { kRed = 0, kInsect = 1, kOil = 2, kKinds = 3 };
+		struct BloodLook
+		{
+			std::uint8_t r, g, b;          // runs and splats on bodies
+			float        rim[3], core[3];  // a cut's painted slash: where it thins out, and its middle
+			float        drop[3];          // flying drops and beads (red: from the settings)
+			std::uint8_t wound[3];         // the wound layer's colour, which also tells the wound shader the kind
+			const char*  model;            // a file each: drops of one file share one material, and so one colour
+		};
+		constexpr BloodLook kLook[kKinds] = {
+			{ 31, 1, 1, { 40.f, 4.f, 4.f }, { 26.f, 2.f, 2.f }, { 0.f, 0.f, 0.f }, { 40, 4, 5 }, "RealBlood\\drop.nif" },
+			{ 25, 36, 5, { 32.f, 46.f, 7.f }, { 19.f, 28.f, 4.f }, { 0.17f, 0.25f, 0.03f }, { 30, 44, 6 }, "RealBlood\\drop1.nif" },
+			{ 13, 11, 17, { 19.f, 16.f, 25.f }, { 10.f, 8.f, 13.f }, { 0.06f, 0.05f, 0.08f }, { 16, 13, 22 }, "RealBlood\\drop2.nif" },
+		};
+		bool HasText(const char* a_text, std::string_view a_lower)
+		{
+			if (!a_text) return false;
+			std::string t(a_text);
+			for (auto& c : t) c = char(std::tolower(static_cast<unsigned char>(c)));
+			return t.find(a_lower) != std::string::npos;
+		}
+		// from the race's blood material, which is what the game itself goes by
+		int KindOf(RE::TESObjectREFR* a_ref)
+		{
+			auto* a = a_ref && s.monsterBlood ? a_ref->As<RE::Actor>() : nullptr;
+			auto* race = a ? a->GetRace() : nullptr;
+			auto* m = race ? race->bloodImpactMaterial : nullptr;
+			if (!m) return kRed;
+			if (HasText(m->materialName.c_str(), "insect")) return kInsect;
+			if (HasText(m->materialName.c_str(), "skinmetal")) return kOil;
+			return kRed;
 		}
 
 		// ---- engine data ----
@@ -237,7 +279,8 @@ namespace RB::Bodies
 			Grid                                      restGrid;              // the same over the rest pose (built once): drops
 			std::uint64_t                             bonesFrame = ~0ull;    // M posed this frame (PoseBones)
 			std::unordered_map<std::uint64_t, RunPoint> mirLast;
-			struct Splat { std::int32_t tri; V3 bc; V3 vel; float r; };
+			int                                       kind = kRed;   // its blood
+			struct Splat { std::int32_t tri; V3 bc; V3 vel; float r; int kind; };
 			std::vector<Splat>                        pendingSplats;
 			struct Mark { RunPoint a, b; float w; bool cut; };
 			std::vector<Mark>                         pending;  // cuts waiting for the sheet
@@ -828,8 +871,8 @@ namespace RB::Bodies
 		// colour is blood and whose transparency is a mask in the piece's own UV space. Nothing shows
 		// until a wound or a run clears the mask; then the blood is simply there, glued to the skin.
 		constexpr int kSheetN = 1024;
-		constexpr std::uint8_t kBloodR = 31, kBloodG = 1, kBloodB = 1;      // Sanguine Symphony ground blood colour (26), a touch brighter
-		constexpr std::uint8_t kCoreR = kBloodR, kCoreG = kBloodG, kCoreB = kBloodB;   // cut = same blood as its runs
+
+
 		std::array<bool, 48> g_slotUsed{};
 
 		struct Sheet
@@ -853,6 +896,7 @@ namespace RB::Bodies
 			std::vector<std::uint8_t>           wnd;
 			int                                 wx0 = kSheetN, wy0 = kSheetN, wx1 = -1, wy1 = -1;
 			int                                 slot = -1;
+			int                                 kind = 0;
 			int                                 dx0 = kSheetN, dy0 = kSheetN, dx1 = -1, dy1 = -1;
 			bool                                dyn = false;
 			bool                                partLogged = false;
@@ -927,7 +971,7 @@ namespace RB::Bodies
 		void AllocWoundDepth(Sheet& sh)
 		{
 			sh.wnd.assign(std::size_t(kSheetN) * kSheetN * 4, 0);
-			for (std::size_t i = 0; i < sh.wnd.size(); i += 4) { sh.wnd[i] = 40; sh.wnd[i + 1] = 4; sh.wnd[i + 2] = 5; }
+			for (std::size_t i = 0; i < sh.wnd.size(); i += 4) { for (int c = 0; c < 3; ++c) sh.wnd[i + c] = kLook[sh.kind].wound[c]; }
 		}
 
 		void CreateWoundLayer(Body& b, Sheet& sh, RE::BSLightingShaderProperty* srcProp, RE::BSLightingShaderMaterialBase* srcMat)
@@ -1073,9 +1117,10 @@ namespace RB::Bodies
 			if (!dev)
 				return false;
 			auto sh = std::make_unique<Sheet>();
+			sh->kind = b.kind;
 			sh->rgba.assign(std::size_t(kSheetN) * kSheetN * 4, 0);
 			for (std::size_t i = 0; i < sh->rgba.size(); i += 4) {
-				sh->rgba[i] = s.sheetDebugFill ? 255 : kBloodR; sh->rgba[i + 1] = kBloodG; sh->rgba[i + 2] = kBloodB; sh->rgba[i + 3] = s.sheetDebugFill ? 255 : 0;
+				sh->rgba[i] = s.sheetDebugFill ? 255 : kLook[b.kind].r; sh->rgba[i + 1] = kLook[b.kind].g; sh->rgba[i + 2] = kLook[b.kind].b; sh->rgba[i + 3] = s.sheetDebugFill ? 255 : 0;
 			}
 			REX::W32::D3D11_TEXTURE2D_DESC td{};
 			td.width = td.height = kSheetN;
@@ -1282,9 +1327,9 @@ namespace RB::Bodies
 					const float a = std::clamp(Rb + 0.75f - d, 0.f, 1.f);
 					if (a <= 0.f) continue;
 					auto* q = &sh->rgba[(std::size_t(y) * kSheetN + x) * 4];
-					q[0] = std::uint8_t(q[0] + (kBloodR - q[0]) * a);
-					q[1] = std::uint8_t(q[1] + (kBloodG - q[1]) * a);
-					q[2] = std::uint8_t(q[2] + (kBloodB - q[2]) * a);
+					q[0] = std::uint8_t(q[0] + (kLook[b.kind].r - q[0]) * a);
+					q[1] = std::uint8_t(q[1] + (kLook[b.kind].g - q[1]) * a);
+					q[2] = std::uint8_t(q[2] + (kLook[b.kind].b - q[2]) * a);
 					q[3] = std::uint8_t(std::max(float(q[3]), a * 255.f));
 					if (!sh->nrm.empty() && d < R && d > 1e-3f)
 						DepthPixel(*sh, x, y, dx / d, dy / d, 3.2f * d / R);
@@ -1306,9 +1351,9 @@ namespace RB::Bodies
 						const float a = std::clamp(sr + 0.6f - std::hypot(x + 0.5f - sx, y + 0.5f - sy), 0.f, 1.f);
 						if (a <= 0.f) continue;
 						auto* q = &sh->rgba[(std::size_t(y) * kSheetN + x) * 4];
-						q[0] = std::uint8_t(q[0] + (kBloodR - q[0]) * a);
-						q[1] = std::uint8_t(q[1] + (kBloodG - q[1]) * a);
-						q[2] = std::uint8_t(q[2] + (kBloodB - q[2]) * a);
+						q[0] = std::uint8_t(q[0] + (kLook[b.kind].r - q[0]) * a);
+						q[1] = std::uint8_t(q[1] + (kLook[b.kind].g - q[1]) * a);
+						q[2] = std::uint8_t(q[2] + (kLook[b.kind].b - q[2]) * a);
 						q[3] = std::uint8_t(std::max(float(q[3]), a * 255.f));
 					}
 				sh->dx0 = std::min(sh->dx0, a0); sh->dy0 = std::min(sh->dy0, b0);
@@ -1394,7 +1439,9 @@ namespace RB::Bodies
 			if (a > 0.01f) {
 				// near-black dark red, a shade lighter where it thins out into the skin
 				const float core = d < edge ? std::clamp(1.f - d / std::max(0.5f, edge), 0.f, 1.f) : 0.f;
-				const float cr = 40.f - 14.f * core, cg = 4.f - 2.f * core, cb = 4.f - 2.f * core;
+				const auto& lk = kLook[sh.kind];
+				const float cr = lk.rim[0] + (lk.core[0] - lk.rim[0]) * core, cg = lk.rim[1] + (lk.core[1] - lk.rim[1]) * core,
+							cb = lk.rim[2] + (lk.core[2] - lk.rim[2]) * core;
 				mixc(cr, cg, cb, a);
 				q[3] = std::uint8_t(std::max(float(q[3]), a * 255.f));
 				TornPixel(sh, x, y, 0.f, 0.f, std::uint8_t(10 + (1.f - a) * 60.f), false);   // matte
@@ -1468,8 +1515,7 @@ namespace RB::Bodies
 					if (a <= 0.f) continue;
 					auto* q = &sh->rgba[(std::size_t(y) * kSheetN + x) * 4];
 					const std::uint8_t na = std::uint8_t(std::min(255.f, std::max(float(q[3]), a * 255.f)));
-					const bool core = cut && a > 0.6f;
-					const float cr = core ? kCoreR : kBloodR, cg = core ? kCoreG : kBloodG, cb = core ? kCoreB : kBloodB;
+					const float cr = kLook[b.kind].r, cg = kLook[b.kind].g, cb = kLook[b.kind].b;
 					q[0] = std::uint8_t(q[0] + (cr - q[0]) * a);
 					q[1] = std::uint8_t(q[1] + (cg - q[1]) * a);
 					q[2] = std::uint8_t(q[2] + (cb - q[2]) * a);
@@ -2060,6 +2106,7 @@ namespace RB::Bodies
 			}
 			auto b = std::make_unique<Body>();
 			b->geom = RE::NiPointer<RE::BSTriShape>(tri);
+			b->kind = KindOf(tri->GetUserData());
 			b->rng.s = 0x9E3779B1u ^ std::uint32_t(reinterpret_cast<std::uintptr_t>(tri));
 			const auto tb0 = std::chrono::steady_clock::now();
 			const bool recalled = RecallRead(*b);
@@ -2252,19 +2299,22 @@ namespace RB::Bodies
 			float       shown = 0.f;   // unused
 			RE::NiPointer<RE::BSTempEffectParticle> fx;   // our own drop model (meshes\RealBlood\drop.nif), moved with it
 			bool        tinted = false;
+			int         kind = kRed;
 			float       wait = 0.f;   // time it stood still because the frame's budget was spent: made up when it moves
 		};
 		// the drop model's effect shader draws unlit (full bright whatever the light): give it a dark blood colour.
 		// Absolute values, never scaled from what is there: the material can be shared by every drop.
-		void TintDrop(RE::NiAVObject* a_obj)
+		void TintDrop(RE::NiAVObject* a_obj, int a_kind)
 		{
 			if (!a_obj) return;
 			const float k = std::max(0.f, s.dropBrightness);
+			const auto& dc = kLook[a_kind].drop;
+			const RE::NiColorA col = a_kind == kRed ? RE::NiColorA{ s.dropR * k, s.dropG * k, s.dropB * k, 1.f } : RE::NiColorA{ dc[0] * k, dc[1] * k, dc[2] * k, 1.f };
 			RE::BSVisit::TraverseScenegraphGeometries(a_obj, [&](RE::BSGeometry* g) {
 				auto* esp = g ? netimmerse_cast<RE::BSEffectShaderProperty*>(g->GetGeometryRuntimeData().properties[RE::BSGeometry::States::kEffect].get()) : nullptr;
 				auto* mat = esp ? static_cast<RE::BSEffectShaderMaterial*>(esp->material) : nullptr;
 				if (mat) {
-					mat->baseColor = RE::NiColorA{ s.dropR * k, s.dropG * k, s.dropB * k, 1.f };
+					mat->baseColor = col;
 					mat->baseColorScale = 1.f;
 				}
 				return RE::BSVisit::BSVisitControl::kContinue;
@@ -2332,14 +2382,14 @@ namespace RB::Bodies
 						it = b.beads.fx.end();
 					}
 					if (it == b.beads.fx.end()) {
-						RE::NiPointer<RE::BSTempEffectParticle> fx(RE::BSTempEffectParticle::Spawn(cell, 20.f, "RealBlood\\drop.nif", m, N3(at), scale, 7, nullptr));
+						RE::NiPointer<RE::BSTempEffectParticle> fx(RE::BSTempEffectParticle::Spawn(cell, 20.f, kLook[b.kind].model, m, N3(at), scale, 7, nullptr));
 						if (!fx) continue;
 						it = b.beads.fx.emplace(key, fx).first;
 						++g_beadCount;
 					}
 					auto* obj = it->second ? it->second->particleObject.get() : nullptr;
 					if (!obj) continue;
-					TintDrop(obj);
+					TintDrop(obj, b.kind);
 					// a bead: a little longer than it is wide, flattened against the skin
 					RE::NiMatrix3 ms = m;
 					for (int k = 0; k < 3; ++k) { ms.entry[k][0] *= 0.85f; ms.entry[k][1] *= 1.3f; ms.entry[k][2] *= 0.6f; }
@@ -2359,14 +2409,14 @@ namespace RB::Bodies
 		// A splat is queued and painted in the frame loop, a few milliseconds a frame for all bodies: a stump's ring
 		// is a few hundred splats, and a splat on a small gore piece whose texture is stretched far covers a large
 		// part of its blood layer, so painting them at once stalled the game for a tenth of a second or more.
-		void PaintSplat(Body& b, std::int32_t tri, const V3& bc, const V3& vel, float r)
+		void PaintSplat(Body& b, std::int32_t tri, const V3& bc, const V3& vel, float r, int kind = -1)
 		{
 			if (tri < 0) return;
-			if (b.pendingSplats.size() < 4000) b.pendingSplats.push_back({ tri, bc, vel, r });
+			if (b.pendingSplats.size() < 4000) b.pendingSplats.push_back({ tri, bc, vel, r, kind < 0 ? b.kind : kind });
 			if (!b.sheet) b.wantSheet = true;
 		}
 
-		void PaintSplatNow(Body& b, std::int32_t tri, const V3& bc, const V3& vel, float r)
+		void PaintSplatNow(Body& b, std::int32_t tri, const V3& bc, const V3& vel, float r, int kind)
 		{
 			auto* sh = b.sheet.get();
 			if (!sh || tri < 0 || std::size_t(tri) * 3 + 2 >= b.mesh.idx.size()) return;
@@ -2419,9 +2469,9 @@ namespace RB::Bodies
 						const float a = std::clamp((1.f - d) * sharp, 0.f, 1.f);
 						if (a <= 0.f) continue;
 						auto* q = &sh->rgba[(std::size_t(y) * kSheetN + x) * 4];
-						q[0] = std::uint8_t(q[0] + (kBloodR - q[0]) * a);
-						q[1] = std::uint8_t(q[1] + (kBloodG - q[1]) * a);
-						q[2] = std::uint8_t(q[2] + (kBloodB - q[2]) * a);
+						q[0] = std::uint8_t(q[0] + (kLook[kind].r - q[0]) * a);
+						q[1] = std::uint8_t(q[1] + (kLook[kind].g - q[1]) * a);
+						q[2] = std::uint8_t(q[2] + (kLook[kind].b - q[2]) * a);
 						q[3] = std::uint8_t(std::max(float(q[3]), a * 255.f));
 					}
 				sh->dx0 = std::min(sh->dx0, x0); sh->dy0 = std::min(sh->dy0, y0);
@@ -2438,7 +2488,7 @@ namespace RB::Bodies
 			++b.stat[5];
 		}
 
-		void SpawnDrops(const V3& at, const V3& n, const V3& attack, int count, const void* skip, Rng& rng)
+		void SpawnDrops(const V3& at, const V3& n, const V3& attack, int count, const void* skip, Rng& rng, int kind)
 		{
 			const V3 t = norm(attack - n * dot(attack, n));
 			for (int i = 0; i < count && g_drops.size() < 250; ++i) {
@@ -2447,6 +2497,7 @@ namespace RB::Bodies
 					// weak: dribbles out and falls back onto the wounded person themselves
 					V3 d = n * (0.5f + rng() * 0.5f) + V3{ rng() - 0.5f, rng() - 0.5f, -0.3f - rng() * 0.5f } * 0.7f;
 					g_drops.push_back({ at + n * 0.6f, norm(d) * (12.f + rng() * 45.f), 0.3f + rng() * 0.5f, 0.f, nullptr });
+					g_drops.back().kind = kind;
 					continue;
 				}
 				const bool back = roll < 0.55f;
@@ -2454,6 +2505,7 @@ namespace RB::Bodies
 				       V3{ rng() - 0.5f, rng() - 0.5f, rng() * 0.6f - 0.1f } * 0.8f;
 				const float speed = (back ? 90.f : 140.f) + rng() * 220.f;
 				g_drops.push_back({ at + n * 1.2f, norm(d) * speed, 0.25f + rng() * 0.45f, 0.f, skip });
+				g_drops.back().kind = kind;
 			}
 		}
 
@@ -2505,7 +2557,7 @@ namespace RB::Bodies
 			const V3 t = attack - wn * dot(attack, wn);
 			const V3 dir = norm(wn * 0.85f + (len(t) > 1e-3f ? norm(t) * 0.45f : V3{}) + V3{ 0, 0, 0.15f });
 			SpawnSpurt(at + wn * 0.8f, dir, scale);
-			SpawnDrops(at, wn, attack, drops, b.geom.get(), b.rng);
+			SpawnDrops(at, wn, attack, drops, b.geom.get(), b.rng, b.kind);
 		}
 
 		void AddPulses(RE::BSTriShape* g, std::int32_t tri, const V3& bc, const V3& attack, bool heavy)
@@ -2562,7 +2614,7 @@ namespace RB::Bodies
 			out.obj = RE::TESHavokUtilities::FindCollidableObject(*pick.rayOutput.rootCollidable);
 			return true;
 		}
-		void WorldStain(const WorldHitInfo& h, const V3& vel, float r);
+		void WorldStain(const WorldHitInfo& h, const V3& vel, float r, int kind);
 
 		bool WorldBlocks(const V3& a, const V3& e)
 		{
@@ -2647,7 +2699,7 @@ namespace RB::Bodies
 							if (dot(nn, b->mesh.nrm[i0] + b->mesh.nrm[i1] + b->mesh.nrm[i2]) < 0.f) nn = nn * -1.f;
 							const bool crossed = dot(a - q, nn) > 0.f && dot(e - q, nn) <= 0.f;
 							if (dist < d.r + 0.3f || (crossed && dist < len(e - a) + 1.f)) {
-								PaintSplat(*b, tri, bc, d.v, d.r * 0.9f);
+								PaintSplat(*b, tri, bc, d.v, d.r * 0.9f, d.kind);
 								b->idle = 0.f;
 								hit = true;
 								Dbg("drop landed on '{}' at {:.0f} units/s", t->name.c_str(), len(d.v));
@@ -2661,7 +2713,7 @@ namespace RB::Bodies
 						if (WorldHit(a, e, wh)) {
 							// people are handled above (their meshes, not their capsules)
 							if (wh.ref && wh.ref->As<RE::Actor>()) { d.p = e; continue; }
-							if (s.worldStains) WorldStain(wh, d.v, d.r);
+							if (s.worldStains) WorldStain(wh, d.v, d.r, d.kind);
 							d.age = -1.f;
 							break;
 						}
@@ -2690,7 +2742,7 @@ namespace RB::Bodies
 				m.entry[2][0] = x.z; m.entry[2][1] = f.z; m.entry[2][2] = z.z;
 				const float scale = std::clamp(d.r * 2.0f, 0.6f, 1.4f) * s.dropScale;
 				if (!d.fx && shown < 160) {
-					d.fx.reset(RE::BSTempEffectParticle::Spawn(cell2, 6.f, "RealBlood\\drop.nif", m, RE::NiPoint3{ d.p.x, d.p.y, d.p.z }, scale, 7, nullptr));
+					d.fx.reset(RE::BSTempEffectParticle::Spawn(cell2, 6.f, kLook[d.kind].model, m, RE::NiPoint3{ d.p.x, d.p.y, d.p.z }, scale, 7, nullptr));
 				}
 				if (d.fx) {
 					++shown;
@@ -2702,7 +2754,7 @@ namespace RB::Bodies
 							o && o->AsNode() ? o->AsNode()->GetChildren().size() : 0, o ? o->GetFlags().any(RE::NiAVObject::Flag::kHidden) : false);
 					}
 					if (auto* obj = d.fx->particleObject.get()) {
-						if (!d.tinted) { TintDrop(obj); d.tinted = true; }
+						if (!d.tinted) { TintDrop(obj, d.kind); d.tinted = true; }
 						// motion streak: fast drops read as short red streaks, slow ones as round beads
 						const float sp = len(d.v);
 						const float stretch = std::clamp(1.f + sp / 160.f, 1.f, 4.f);
@@ -3119,26 +3171,27 @@ namespace RB::Bodies
 		// ================= world blood (TTWVR splats, wall runs, pools) =================
 		using AddSimple_t = std::int32_t (*)(RE::BGSDecalManager*, DecalData*, bool);
 		REL::Relocation<AddSimple_t>                  g_addSimple;
-		DecalData                                     g_stainTmpl{};          // a game-built blood decal (see AddSimpleHook)
-		bool                                          g_haveStainTmpl = false;
-		bool                                          g_stainFlag = true;     // what the game passes with its own blood decals
-		bool                                          g_stainOnGeom = false;  // the game passes the hit geometry, not its node
-		const RE::BGSTextureSet*                      g_stainGameTS = nullptr; // the game's blood decal texture set
-		const RE::BGSTextureSet*                      g_poolTS = nullptr;
+		const RE::BGSTextureSet*                      g_poolTS[kKinds]{};
+		const RE::BGSTextureSet*                      g_wallTS[kKinds]{};
+		const RE::BGSTextureSet*                      g_splatTS[kKinds][3]{};
 		std::uint32_t                                 g_worldLog = 120;
 
 		struct WorldRun
 		{
-			DecalData                     tmpl{};
+			RE::TESObjectCELL*            cell = nullptr;
+			RE::ObjectRefHandle           ref;
 			RE::NiPointer<RE::NiAVObject> obj;
-			V3   pos, n, lastEmit;
-			float vol, age = 0.f, phase, meander, thick, bend, absorb;
-			bool alive = true;
+			V3    start, n;
+			float vol, age = 0.f, thick, absorb, len = 0.f, stamped = 0.f;
+			int   kind = kRed;
+			bool  alive = true;
 		};
 		struct Pool
 		{
-			DecalData                     tmpl{};
+			RE::TESObjectCELL*            cell = nullptr;
+			RE::ObjectRefHandle           ref;
 			RE::NiPointer<RE::NiAVObject> obj;
+			int   kind = kRed;
 			V3    pos, n;
 			float vol = 0.f, stampedR = 0.f;
 			int   stamps = 0;
@@ -3153,6 +3206,7 @@ namespace RB::Bodies
 		{
 			DecalData                     d{};
 			RE::NiPointer<RE::NiAVObject> obj;
+			int                           kind = kRed;
 		};
 		std::vector<Landing>                           g_landings;
 		void WorldProbe(RE::NiAVObject* a_obj, const V3& a_at, const V3& a_n);
@@ -3173,9 +3227,44 @@ namespace RB::Bodies
 			return q(p.x, sxy) | (q(p.y, sxy) << 21) | (q(p.z, sz) << 42);
 		}
 
+		bool IsPoolOrRun(const RE::BGSTextureSet* ts)
+		{
+			for (int k = 0; k < kKinds; ++k) if (ts == g_poolTS[k] || ts == g_wallTS[k]) return true;
+			return false;
+		}
+		// the kind of blood a world decal shows, by its texture (Sanguine Symphony's folders: Default, Insect, Oil)
+		int KindOfSet(const RE::BGSTextureSet* ts)
+		{
+			if (!ts || !s.monsterBlood) return kRed;
+			for (int k = 0; k < kKinds; ++k)
+				for (auto* t : g_splatTS[k]) if (t == ts) return k;
+			const char* t = ts->textures[0].textureName.c_str();
+			if (HasText(t, "insect") || HasText(t, "chaurus") || HasText(t, "green")) return kInsect;
+			if (HasText(t, "\\oil") || HasText(t, "dwarven") || HasText(t, "dwemer")) return kOil;
+			return kRed;
+		}
+		const RE::BGSTextureSet* PickStain(int kind)
+		{
+			auto* t = g_splatTS[kind][int(g_wrng() * 3.f) % 3];
+			return t ? t : g_splatTS[kind][0];
+		}
+		// our texture on a decal: one whole picture (0xFF; 0..3 would show a quarter of it, for textures that hold
+		// four splats like Sanguine Symphony's), blended, not cut out, no parallax
+		void DressWorld(DecalData& d, const RE::BGSTextureSet* ts)
+		{
+			d.at<const RE::BGSTextureSet*>(kTexSet) = ts;
+			d.at<const RE::BGSTextureSet*>(kTexSet2) = nullptr;
+			d.at<float>(0x98) = ts->decalData ? ts->decalData->data.shininess : 24.f;
+			d.at<float>(0xA4) = d.at<float>(0xA8) = d.at<float>(0xAC) = s.stainBrightness;
+			d.at<std::uint8_t>(0xB4) = 0xFF;
+			d.at<std::uint8_t>(0xB7) = 0;
+			d.at<std::uint8_t>(0xB8) = 0;
+			d.at<std::uint8_t>(0xB9) = 1;
+		}
+
 		bool IsBloodSet(const RE::BGSTextureSet* ts)
 		{
-			if (!ts || ts == g_runTS || ts == g_poolTS || g_bruise.contains(ts))
+			if (!ts || ts == g_runTS || IsPoolOrRun(ts) || g_bruise.contains(ts))
 				return false;
 			auto* f = ts->GetFile(0);
 			if (!f)
@@ -3200,31 +3289,63 @@ namespace RB::Bodies
 			return low.find("blood") != std::string::npos || low.find("sanguinesymphony") != std::string::npos;
 		}
 
-		bool CellAlive(DecalData& d)
+		// A mark on the world. The engine puts a decal on one GEOMETRY, and quietly makes nothing when it is given a
+		// node (what a ray hit names): so every drawn piece of the thing that was hit, near the spot, gets it, as
+		// the game does with its own. Returns how many pieces took it.
+		int PlaceWorld(RE::NiAVObject* a_obj, const RE::ObjectRefHandle& a_ref, RE::TESObjectCELL* a_cell, const RE::BGSTextureSet* ts,
+			const V3& at, const V3& n, const V3& along, float across, float lengthwise)
 		{
-			auto* c = d.at<RE::TESObjectCELL*>(0x80);
-			return c && c->IsAttached();
-		}
-
-		std::int32_t SpawnWorld(DecalData& tmpl, RE::NiAVObject* obj, const RE::BGSTextureSet* ts, const V3& at, const V3& n,
-			const V3& along, float w, float h)
-		{
-			if (!ts || !obj || !CellAlive(tmpl))
-				return -1;
-			DecalData d = tmpl;
-			const V3 side = norm(cross(n, along));
-			d.at<V3>(kOrigin) = at + n * 1.5f;
+			auto* mgr = RE::BGSDecalManager::GetSingleton();
+			if (!mgr || !ts || !a_cell || !a_cell->IsAttached() || !g_addSimple.address()) return 0;
+			auto ref = a_ref.get();
+			RE::NiAVObject* root = ref ? ref->Get3D() : nullptr;
+			if (!root) root = a_obj;
+			const float reach = std::max(across, lengthwise) * 0.6f + 2.f;
+			std::vector<RE::BSTriShape*> on;
+			auto look = [&](RE::NiAVObject* o) {
+				RE::BSVisit::TraverseScenegraphGeometries(o, [&](RE::BSGeometry* g) {
+					auto* t = g ? g->AsTriShape() : nullptr;
+					if (!t || !t->parent || t->GetFlags().any(RE::NiAVObject::Flag::kHidden)) return RE::BSVisit::BSVisitControl::kContinue;
+					auto& rd = t->GetGeometryRuntimeData();
+					if (rd.skinInstance) return RE::BSVisit::BSVisitControl::kContinue;
+					if (len(P3(t->worldBound.center) - at) > t->worldBound.radius + reach) return RE::BSVisit::BSVisitControl::kContinue;
+					auto* p = netimmerse_cast<RE::BSLightingShaderProperty*>(rd.properties[RE::BSGeometry::States::kEffect].get());
+					using F = RE::BSShaderProperty::EShaderPropertyFlag;
+					if (!p || p->flags.any(F::kDecal, F::kDynamicDecal)) return RE::BSVisit::BSVisitControl::kContinue;
+					auto* al = netimmerse_cast<RE::NiAlphaProperty*>(rd.properties[RE::BSGeometry::States::kProperty].get());
+					if (al && (al->alphaFlags & 1)) return RE::BSVisit::BSVisitControl::kContinue;
+					on.push_back(t);
+					return on.size() < 8 ? RE::BSVisit::BSVisitControl::kContinue : RE::BSVisit::BSVisitControl::kStop;
+				});
+			};
+			if (root) look(root);
+			else if (auto* land = a_cell->GetRuntimeData().cellLand; land && land->loadedData)
+				for (auto* m : land->loadedData->mesh) if (m) look(m);
+			if (on.empty()) return 0;
+			// as the engine's own constructor and its impact code fill it (1.6: 1401FC810, 1406BADD0)
+			DecalData d{};
+			d.at<V3>(kOrigin) = at + n * 0.5f;
+			d.at<V3>(kDir) = V3{ 0, 0, 1 };
 			d.at<V3>(kNormal) = n;
-			d.at<const RE::BGSTextureSet*>(kTexSet) = ts;
-			d.at<const RE::BGSTextureSet*>(kTexSet2) = nullptr;
-			(void)side;
-			const int hc = AimFrame(d, n * -1.f, along);
-			d.at<float>(kWidth) = hc == 1 ? w : h;   // 0x4C goes with column 0, 0x50 with column 1
-			d.at<float>(0x50) = hc == 1 ? h : w;
-			auto* p = new (&d.at<RE::NiPointer<RE::NiAVObject>>(kAvObj)) RE::NiPointer<RE::NiAVObject>(obj);
-			const auto r = g_addSimple(RE::BGSDecalManager::GetSingleton(), &d, true);
-			p->~NiPointer();
-			return r;
+			d.at<RE::ObjectRefHandle>(0x24) = a_ref;
+			d.at<std::int32_t>(0x48) = -1;
+			d.at<float>(0x54) = 8.f;
+			SetCol(d, 0, V3{ 1, 0, 0 }); SetCol(d, 1, V3{ 0, 1, 0 }); SetCol(d, 2, V3{ 0, 0, 1 });
+			d.at<RE::TESObjectCELL*>(0x80) = a_cell;
+			d.at<float>(0x9C) = 50.f;   // surfaces turned further than this from the hit one are left clean (degrees)
+			d.at<float>(0xA0) = 16.f;
+			d.at<std::uint8_t>(0xB6) = 1;
+			DressWorld(d, ts);
+			const int hc = AimFrame(d, n * -1.f, along);   // project INTO the surface
+			d.at<float>(kWidth) = hc == 1 ? across : lengthwise;   // 0x4C goes with column 0, 0x50 with column 1
+			d.at<float>(0x50) = hc == 1 ? lengthwise : across;
+			int took = 0;
+			for (auto* t : on) {
+				auto* p = new (&d.at<RE::NiPointer<RE::NiAVObject>>(kAvObj)) RE::NiPointer<RE::NiAVObject>(t);
+				if (g_addSimple(mgr, &d, true) != -1) ++took;
+				p->~NiPointer();
+			}
+			return took;
 		}
 
 		// TTWVR 0x1046c6d0: the stain is stretched along the drop's travel by 1/sin(impact angle), area kept.
@@ -3269,52 +3390,53 @@ namespace RB::Bodies
 		}
 
 		// Blood landing on the world feeds wall runs (steep) and pools (floors), TTWVR 0x10473420 / 0x10472ff0.
-		void Collect(DecalData* d)
+		void Collect(DecalData* d, int kind)
 		{
 			const V3 n = norm(d->at<V3>(kNormal)), o = d->at<V3>(kOrigin);
 			auto* obj = d->at<RE::NiAVObject*>(kAvObj);
-			if (!obj)
-				return;
+			auto* cell = d->at<RE::TESObjectCELL*>(0x80);
+			if (!cell) return;
+			const std::uint64_t kk = std::uint64_t(kind) << 63 ^ std::uint64_t(kind >> 1) << 62;   // (each kind gathers on its own)
 			const float w = d->at<float>(kWidth);
 			const float vol = std::clamp(0.03f * (w / 16.f) * (w / 16.f), 0.01f, 0.12f) * s.worldVolume;
 			if (std::fabs(n.z) < 0.6f && s.wallRuns) {
-				auto& c = g_wallCells[CellKey(o, 1.2f, 1.2f)];
+				// (a spot of 5 units: with 1.2 it took some eight drops on the same finger's breadth, and no run ever started)
+				auto& c = g_wallCells[CellKey(o, 5.f, 5.f) ^ kk];
 				if (g_time - c.t > 30.f) c = {};
 				c.vol += vol;
 				c.t = g_time;
-				if (!c.ran && c.vol >= 0.08f && g_runs.size() < 128) {
+				if (!c.ran && c.vol >= 0.02f && g_runs.size() < 24) {
 					c.ran = true;
 					WorldRun r;
-					std::memcpy(r.tmpl.raw, d->raw, sizeof(r.tmpl.raw));
-					r.tmpl.at<void*>(kAvObj) = nullptr;
+					r.cell = cell;
+					r.ref = d->at<RE::ObjectRefHandle>(0x24);
 					r.obj = RE::NiPointer<RE::NiAVObject>(obj);
-					r.pos = r.lastEmit = o;
+					r.start = o;
 					r.n = n;
-					r.vol = c.vol;
-					r.phase = g_wrng() * 6.28f;
-					r.meander = 0.6f + g_wrng() * 1.6f;
-					r.thick = std::clamp(std::exp(Gauss() * 0.42f), 0.5f, 2.2f);
-					r.bend = Gauss() * 0.06f;
-					r.absorb = g_wrng() < 0.3f ? 3.f + g_wrng() * 3.f : 0.55f + g_wrng() * 1.15f;
+					r.kind = kind;
+					r.vol = std::max(c.vol, 0.05f + g_wrng() * 0.13f);   // enough to run a hand's length or two
+					r.thick = std::clamp(std::exp(Gauss() * 0.3f), 0.6f, 1.6f);
+					r.absorb = 0.6f + g_wrng() * 0.8f;
 					g_runs.push_back(std::move(r));
 					if (g_worldLog) { --g_worldLog; spdlog::info("wall run started, volume {:.3f}", c.vol); }
 				}
-			} else if (n.z > 0.6f && s.pools && g_poolTS) {
+			} else if (n.z > 0.6f && s.pools && g_poolTS[kind]) {
 				for (auto& p : g_pools)
-					if (len(p.pos - o) < std::max(6.f, 5.f * std::sqrt(p.vol) * 6.f)) {
+					if (p.kind == kind && len(p.pos - o) < std::max(6.f, 5.f * std::sqrt(p.vol) * 6.f)) {
 						p.vol += vol;
 						p.last = g_time;
 						return;
 					}
-				auto& c = g_floorCells[CellKey(o, 1.5f, 6.f)];
+				auto& c = g_floorCells[CellKey(o, 1.5f, 6.f) ^ kk];
 				if (g_time - c.t > 60.f) c = {};
 				c.vol += vol;
 				c.t = g_time;
 				if (!c.ran && c.vol >= 0.15f && g_pools.size() < 32) {
 					c.ran = true;
 					Pool p;
-					std::memcpy(p.tmpl.raw, d->raw, sizeof(p.tmpl.raw));
-					p.tmpl.at<void*>(kAvObj) = nullptr;
+					p.cell = cell;
+					p.ref = d->at<RE::ObjectRefHandle>(0x24);
+					p.kind = kind;
 					p.obj = RE::NiPointer<RE::NiAVObject>(obj);
 					p.pos = o;
 					p.n = n;
@@ -3328,32 +3450,39 @@ namespace RB::Bodies
 
 		// ---- Real Blood's own stains: a drop that lands on the world leaves one (Real Blood.esp splat
 		// texture sets), stretched along its flight by the impact angle; they feed wall runs and pools.
-		const RE::BGSTextureSet* g_splatTS[3] = { nullptr, nullptr, nullptr };
 		struct RecentStain { V3 p; float t; };
 		std::vector<RecentStain> g_recentStains;
 		std::uint32_t            g_stainLog = 40;
-
-		void WorldStain(const WorldHitInfo& h, const V3& vel, float r)
+		struct StainJob
 		{
-			static bool loggedTmpl = false;
-			auto* mgr = RE::BGSDecalManager::GetSingleton();
-			auto* pc = RE::PlayerCharacter::GetSingleton();
-			RE::TESObjectCELL* cell = h.ref ? h.ref->GetParentCell() : nullptr;
-			if (!cell && pc) cell = pc->GetParentCell();
-			const int k = int(g_wrng() * 3.f) % 3;
-			const RE::BGSTextureSet* ts = g_splatTS[k] ? g_splatTS[k] : g_splatTS[0];
-			if (!mgr || !cell || !h.obj || !ts || !g_addSimple.address())
-				return;
-			RE::NiAVObject* obj = h.obj;
-			if (!g_stainOnGeom && !obj->AsNode() && obj->parent) obj = obj->parent;
+			RE::NiPointer<RE::NiAVObject> obj;
+			RE::ObjectRefHandle           ref;
+			V3                            p, n, vel;
+			float                         r;
+			int                           kind;
+		};
+		std::vector<StainJob>    g_stainJobs;
+
+		void WorldStain(const WorldHitInfo& h, const V3& vel, float r, int kind)
+		{
+			if (g_stainJobs.size() >= 128) return;
+			g_stainJobs.push_back({ RE::NiPointer<RE::NiAVObject>(h.obj), h.ref ? h.ref->GetHandle() : RE::ObjectRefHandle{}, h.p, h.n, vel, r, kind });
+		}
+
+		void MakeStain(const StainJob& h)
+		{
+			auto ref = h.ref.get();
+			RE::TESObjectCELL* cell = ref ? ref->GetParentCell() : nullptr;
+			if (!cell)
+				if (auto* tes = RE::TES::GetSingleton()) cell = tes->GetCell(RE::NiPoint3{ h.p.x, h.p.y, h.p.z });
+			if (!cell) return;
 			const V3 n = h.n;
-			V3 vd = len(vel) > 1e-3f ? norm(vel) : n * -1.f;
+			V3 vd = len(h.vel) > 1e-3f ? norm(h.vel) : n * -1.f;
 			if (dot(vd, n) > 0.f) vd = vd * -1.f;
 			// the stain is the drop's blood spread out: area from its volume, longer the flatter it hit
 			const float c = std::clamp(-dot(n, vd), 0.05f, 1.f);
 			const float e = std::clamp(std::sin(84.f * 0.0174533f) / std::sin(std::max(std::asin(c), 2.f * 0.0174533f)), 1.f, 3.5f);
-			const float sp = len(vel);
-			const float base = std::clamp(r * 9.f * (0.8f + std::min(sp, 500.f) / 600.f), 1.8f, 9.f) * s.stainScale;
+			const float base = std::clamp(h.r * 9.f * (0.8f + std::min(len(h.vel), 500.f) / 600.f), 1.8f, 9.f) * s.stainScale;
 			V3 along = vd - n * dot(vd, n);
 			if (len(along) < 1e-3f) along = cross(n, V3{ 0, 0, 1 });
 			if (len(along) < 1e-3f) along = V3{ 1, 0, 0 };
@@ -3361,75 +3490,32 @@ namespace RB::Bodies
 			// stains on top of each other: the second one only adds to the pool/run volume
 			bool dup = false;
 			for (auto& rs : g_recentStains) if (g_time - rs.t < 1.5f && len(rs.p - h.p) < base * 0.35f) { dup = true; break; }
-			// the engine's decal data: a copy of a game-built blood decal when one has been seen (all its fields
-			// right), else filled the way its constructor does (offsets from the 1.6 exe)
-			DecalData d{};
-			const bool fromTmpl = g_haveStainTmpl;
-			if (fromTmpl) std::memcpy(d.raw, g_stainTmpl.raw, sizeof(d.raw));
-			if (!loggedTmpl) {
-				loggedTmpl = true;
-				spdlog::info("world: stains are built from {}", fromTmpl ? "the game's own blood decal" : "scratch (no game blood decal seen yet)");
-			}
-			d.at<V3>(kOrigin) = h.p + n * 1.5f;
-			d.at<V3>(kDir) = V3{ 0, 0, 1 };
-			d.at<V3>(kNormal) = n;
-			d.at<RE::ObjectRefHandle>(0x24) = h.ref ? h.ref->GetHandle() : RE::ObjectRefHandle{};
-			if (g_stainGameTS) ts = g_stainGameTS;   // the game's blood look (ours drew as flat jagged red)
-			d.at<const RE::BGSTextureSet*>(kTexSet) = ts;
-			d.at<const RE::BGSTextureSet*>(kTexSet2) = nullptr;
-			if (!fromTmpl) d.at<std::int32_t>(0x48) = -1;
-			float depth = 8.f, shin = 4.f, pscale = 0.f;
-			std::uint8_t par = 0, blend = 0, test = 1, passes = 0;
-			float cr = 1.f, cg = 1.f, cb = 1.f;
-			if (auto* dd = ts->decalData) {
-				depth = std::max(4.f, dd->data.depth);
-				shin = dd->data.shininess;
-				pscale = dd->data.parallaxScale;
-				passes = std::uint8_t(dd->data.parallaxPasses);
-				par = (dd->data.flags & RE::DECAL_DATA_DATA::kParallax) ? 1 : 0;
-				blend = (dd->data.flags & RE::DECAL_DATA_DATA::kAlphaBlending) ? 1 : 0;
-				test = (dd->data.flags & RE::DECAL_DATA_DATA::kAlphaTesting) ? 1 : 0;
-				cr = dd->data.color.red / 255.f; cg = dd->data.color.green / 255.f; cb = dd->data.color.blue / 255.f;
-			}
-			d.at<float>(0x54) = depth;
-			SetCol(d, 0, V3{ 1, 0, 0 }); SetCol(d, 1, V3{ 0, 1, 0 }); SetCol(d, 2, V3{ 0, 0, 1 });
-			d.at<RE::TESObjectCELL*>(0x80) = cell;
-			if (!fromTmpl) {
-			d.at<float>(0x88) = pscale;
-			d.at<float>(0x98) = shin;
-			d.at<float>(0x9C) = 15.f;
-			d.at<float>(0xA0) = 16.f;
-			d.at<float>(0xA4) = cr; d.at<float>(0xA8) = cg; d.at<float>(0xAC) = cb;
-			d.at<std::uint8_t>(0xB6) = 1;
-			d.at<std::uint8_t>(0xB7) = par;
-			d.at<std::uint8_t>(0xB8) = test;
-			d.at<std::uint8_t>(0xB9) = blend;
-			d.at<std::uint8_t>(0xBA) = passes;
-			}
-			auto* avp = new (&d.at<RE::NiPointer<RE::NiAVObject>>(kAvObj)) RE::NiPointer<RE::NiAVObject>(obj);
-			const int hc = AimFrame(d, n * -1.f, along);   // project INTO the surface (outward drew every stain on thin air)
-			const float across = base / std::sqrt(e), lengthwise = base * std::sqrt(e);
-			d.at<float>(kWidth) = hc == 1 ? across : lengthwise;
-			d.at<float>(0x50) = hc == 1 ? lengthwise : across;
-			std::int32_t res = -2;
+			// (the splat fills about half of its picture)
+			const float across = base * 1.6f / std::sqrt(e), lengthwise = base * 1.6f * std::sqrt(e);
+			int took = 0;
 			if (!dup) {
-				res = g_addSimple(mgr, &d, fromTmpl ? g_stainFlag : true);
+				took = PlaceWorld(h.obj.get(), h.ref, cell, PickStain(h.kind), h.p, n, along, across, lengthwise);
 				g_recentStains.push_back({ h.p, g_time });
 				if (g_recentStains.size() > 200) g_recentStains.erase(g_recentStains.begin(), g_recentStains.begin() + 100);
 			}
 			if (g_stainLog) {
 				--g_stainLog;
-				spdlog::info("stain: on '{}' ({}) n ({:.2f} {:.2f} {:.2f}) {:.1f} x {:.1f} units, impact {:.0f} deg -> {}", obj->name.c_str() ? obj->name.c_str() : "",
-					h.ref ? fmt::format("{:08X}", h.ref->GetFormID()) : std::string("land"), n.x, n.y, n.z, across, lengthwise, std::asin(c) * 57.3f,
-					dup ? "merged into the one under it" : (res == -1 ? "refused by the engine" : fmt::format("placed (result {})", res)));
+				spdlog::info("stain: kind {} on '{}' ({}) n ({:.2f} {:.2f} {:.2f}) {:.1f} x {:.1f} units, impact {:.0f} deg -> {}", h.kind, h.obj && h.obj->name.c_str() ? h.obj->name.c_str() : "",
+					ref ? fmt::format("{:08X}", ref->GetFormID()) : std::string("land"), n.x, n.y, n.z, across, lengthwise, std::asin(c) * 57.3f,
+					dup ? std::string("merged into the one under it") : fmt::format("on {} pieces", took));
 			}
-			WorldProbe(obj, h.p, n);
+			WorldProbe(h.obj.get(), h.p, n);
 			// wall runs and pools grow from what lands
 			if (s.wallRuns || s.pools) {
+				DecalData d{};
+				d.at<V3>(kOrigin) = h.p;
+				d.at<V3>(kNormal) = n;
+				d.at<RE::ObjectRefHandle>(0x24) = h.ref;
+				d.at<RE::NiAVObject*>(kAvObj) = h.obj.get();
+				d.at<RE::TESObjectCELL*>(0x80) = cell;
 				d.at<float>(kWidth) = base;
-				Collect(&d);
+				Collect(&d, h.kind);
 			}
-			avp->~NiPointer();
 		}
 
 		void ProcessLandings();
@@ -3438,47 +3524,44 @@ namespace RB::Bodies
 		{
 			g_time += dt;
 			ProcessLandings();
-			const int steps = std::max(1, int(std::lround(dt * 60.f)));
-			const float h = 1.f / 60.f;
-			const V3    g{ 0, 0, -1 };
+			// marks are made a few a frame: each one is cut out of the surface's mesh by the engine
+			std::uint32_t made = 0;
+			while (made < s.stainsPerFrame && made < g_stainJobs.size() && (!made || FrameLeft() > 1.0)) MakeStain(g_stainJobs[made++]);
+			g_stainJobs.erase(g_stainJobs.begin(), g_stainJobs.begin() + std::ptrdiff_t(made));
+			const V3 g{ 0, 0, -1 };
 			for (auto& r : g_runs) {
-				for (int k = 0; k < steps && r.alive; ++k) {
-					r.age += h;
-					const V3 dd = g - r.n * dot(r.n, g);
-					if (len(dd) < 0.3f || r.age > 20.f || r.vol <= 0.008f || !CellAlive(r.tmpl)) {
-						r.alive = false;
-						break;
-					}
-					r.phase += 2.f * h * r.meander;
-					const float th = std::sin(r.phase) * 0.07f + r.bend + Gauss() * 0.03f;
-					const V3    dir = norm(dd) * std::cos(th) + cross(r.n, norm(dd)) * std::sin(th);
-					const float speed = std::clamp(r.vol * 30.f + 1.f, 1.f, 9.f) * 0.7f;
-					const float step = speed * h;
-					r.pos += dir * step;
-					const float wmm = std::clamp(std::sqrt(r.vol) * 14.f + 3.5f, 3.5f, 10.f);
-					r.vol -= wmm * 0.0012f * step * r.absorb;
-					const float L = len(r.pos - r.lastEmit);
-					if (L >= s.segment) {
-						const float pmm = std::min(std::max(3.f, std::sqrt(r.vol) * 12.f + 2.5f) * r.thick, 10.f);
-						const float wu = pmm * 0.06999f / 0.26f * s.widthScale;  // stripe is ~26% of the texture
-						SpawnWorld(r.tmpl, r.obj.get(), g_runTS, (r.pos + r.lastEmit) * 0.5f, r.n, norm(r.pos - r.lastEmit), wu, L * 1.15f);
-						r.lastEmit = r.pos;
-					}
+				r.age += dt;
+				const V3 dd = g - r.n * dot(r.n, g);
+				if (!r.cell->IsAttached()) { r.alive = false; continue; }
+				const float step = std::clamp(r.vol * 30.f + 1.f, 1.f, 9.f) * 0.7f * std::min(dt, 0.1f);
+				const float wmm = std::clamp(std::sqrt(r.vol) * 14.f + 3.5f, 3.5f, 10.f);
+				r.len += step;
+				r.vol -= wmm * 0.0012f * step * r.absorb;
+				if (len(dd) < 0.3f || r.age > 20.f || r.vol <= 0.008f || r.len > 45.f) r.alive = false;
+				// drawn as one long mark that is laid again, longer, as it grows (a chain of short ones used up the
+				// game's decals and showed its joints)
+				const float L = r.len + 1.f;
+				if (L > std::max(2.5f, r.stamped * 1.5f) || (!r.alive && r.stamped > 0.f && L > r.stamped * 1.1f)) {
+					const V3 down = norm(dd);
+					const float pmm = std::min((4.f + r.thick * 3.f) * (0.8f + std::min(L, 30.f) / 60.f), 11.f);
+					const float wu = pmm * 0.06999f / 0.26f * s.widthScale;  // stripe is ~26% of the texture
+					PlaceWorld(r.obj.get(), r.ref, r.cell, g_wallTS[r.kind], r.start + down * (L * 0.5f - 0.5f), r.n, down, wu, L);
+					r.stamped = L;
 				}
 			}
 			std::erase_if(g_runs, [](const WorldRun& r) { return !r.alive; });
 			for (auto& p : g_pools) {
 				// radius grows with volume (TTWVR merges later blood into the nearest pool)
 				const float R = std::min(4.f + std::sqrt(p.vol) * 22.f, 45.f);
-				if (p.stamps < 6 && R > p.stampedR * 1.25f && CellAlive(p.tmpl)) {
+				if (p.stamps < 6 && R > p.stampedR * 1.25f && p.cell && p.cell->IsAttached()) {
 					const float a = g_wrng() * 6.28f;
 					const V3 t = norm(cross(p.n, V3{ std::cos(a), std::sin(a), 0.f }));
-					SpawnWorld(p.tmpl, p.obj.get(), g_poolTS, p.pos, p.n, len(t) > 0.1f ? t : V3{ 1, 0, 0 }, R * 2.f, R * 2.f * (0.8f + g_wrng() * 0.4f));
+					PlaceWorld(p.obj.get(), p.ref, p.cell, g_poolTS[p.kind], p.pos, p.n, len(t) > 0.1f ? t : V3{ 1, 0, 0 }, R * 2.f, R * 2.f * (0.8f + g_wrng() * 0.4f));
 					p.stampedR = R;
 					++p.stamps;
 				}
 			}
-			std::erase_if(g_pools, [](const Pool& p) { return g_time - p.last > 90.f || !p.obj; });
+			std::erase_if(g_pools, [](const Pool& p) { return g_time - p.last > 90.f; });
 			if (g_wallCells.size() > 4000) g_wallCells.clear();
 			if (g_floorCells.size() > 4000) g_floorCells.clear();
 		}
@@ -3572,7 +3655,7 @@ namespace RB::Bodies
 				L.d.at<V3>(kNormal) = n;
 				// Collect() expects the object pointer in the data
 				L.d.at<RE::NiAVObject*>(kAvObj) = L.obj.get();
-				Collect(&L.d);
+				Collect(&L.d, L.kind);
 				L.d.at<void*>(kAvObj) = nullptr;
 			}
 			g_landings.clear();
@@ -3583,35 +3666,24 @@ namespace RB::Bodies
 			static std::int32_t thunk(RE::BGSDecalManager* a_mgr, DecalData* a_data, bool a_flag)
 			{
 				bool blood = false;
-				// the game's own blood decal is the template for Real Blood's stains: every field the engine sets
-				// (colour, fade, flags) is right, only place, direction, size and texture are changed
-				if (a_data && !g_haveStainTmpl && IsEngineBlood(a_data->at<const RE::BGSTextureSet*>(kTexSet))) {
-					std::memcpy(g_stainTmpl.raw, a_data->raw, sizeof(g_stainTmpl.raw));
-					g_stainTmpl.at<void*>(kAvObj) = nullptr;
-					g_stainTmpl.at<void*>(0x30) = nullptr;
-					g_stainTmpl.at<std::uint64_t>(kNode) = 0;
-					g_haveStainTmpl = true;
-					g_stainFlag = a_flag;
-					auto* eo = a_data->at<RE::NiAVObject*>(kAvObj);
-					g_stainOnGeom = eo && !eo->AsNode();
-					g_stainGameTS = a_data->at<const RE::BGSTextureSet*>(kTexSet);
-					spdlog::info("world: the game's blood decal is on {} '{}', texture '{}'", g_stainOnGeom ? "geometry" : "node", eo && eo->name.c_str() ? eo->name.c_str() : "",
-						g_stainGameTS && g_stainGameTS->textures[0].textureName.c_str() ? g_stainGameTS->textures[0].textureName.c_str() : "");
-					std::string hx;
-					for (std::size_t k = 0x80; k < 0xC8; k += 4) hx += fmt::format(" {:08X}", *reinterpret_cast<const std::uint32_t*>(a_data->raw + k));
-					spdlog::info("world: took the game's blood decal as the stain template (0x80..0xC4:{})", hx);
-				}
+				// blood restored from a save comes through here too, with its place given in the object's own space
+				const bool restored = a_data && a_data->at<std::uint8_t>(0xBE) != 0;
 				if (a_data && s.enable && s.hideEngineBlood && IsEngineBlood(a_data->at<const RE::BGSTextureSet*>(kTexSet))) {
 					static std::uint32_t n = 0;
-					// the game's floor/wall blood goes through as Real Blood's stain (the game's own path is the one
-					// that is known to draw); without stain textures it is hidden as before
 					if (!s.worldStains) {
 						if (++n <= 5) spdlog::info("world: hid another mod's / the game's blood stain ({} so far)", n);
 						return -1;
 					}
-					const auto r = g_addSimple(a_mgr, a_data, a_flag);
-					if (++n <= 5) spdlog::info("world: the game's blood stain went through (flag {}, result {})", a_flag, r);
-					return r;
+					// the game's floor and wall blood (Sanguine Symphony's, when it is installed) keeps its place, size
+					// and kind, and is drawn with our texture
+					if (s.replaceWorldBlood) {
+						auto* was = a_data->at<const RE::BGSTextureSet*>(kTexSet);
+						const int kind = KindOfSet(was);
+						if (auto* ours = PickStain(kind)) {
+							if (++n <= 8) spdlog::info("world: '{}' drawn as our own blood, kind {}{}", was->textures[0].textureName.c_str() ? was->textures[0].textureName.c_str() : "", kind, restored ? " (from the save)" : "");
+							DressWorld(*a_data, ours);
+						}
+					}
 				}
 				if (a_data && s.enable) {
 					try {
@@ -3632,7 +3704,7 @@ namespace RB::Bodies
 					} catch (...) {}
 				}
 				const auto r = g_addSimple(a_mgr, a_data, a_flag);
-				if (blood && r != -1 && (s.wallRuns || s.pools)) {
+				if (blood && !restored && r != -1 && (s.wallRuns || s.pools)) {
 					try {
 						std::scoped_lock l(g_lock);
 						if (g_landings.size() < 256) {
@@ -3640,6 +3712,7 @@ namespace RB::Bodies
 							std::memcpy(L.d.raw, a_data->raw, sizeof(L.d.raw));
 							L.obj = RE::NiPointer<RE::NiAVObject>(a_data->at<RE::NiAVObject*>(kAvObj));
 							L.d.at<void*>(kAvObj) = nullptr;
+							L.kind = KindOfSet(a_data->at<const RE::BGSTextureSet*>(kTexSet));
 							g_landings.push_back(std::move(L));
 						}
 					} catch (...) {}
@@ -5220,6 +5293,7 @@ namespace RB::Bodies
 					if (o->GetFlags().any(RE::NiAVObject::Flag::kHidden) || o->GetAppCulled()) live = false;
 				if (!live) { for (auto& f : r.fx) KillFx(f); r.fx.clear(); r.cap.reset(); continue; }
 				r.fx.resize(r.p.size());
+				const int ringKind = KindOf(aref.get());
 				const float grow = std::clamp((g_time - r.t0) / 2.5f, 0.25f, 1.f);
 				const auto& W = r.cap->world;
 				for (std::size_t i = 0; i < r.p.size(); ++i) {
@@ -5240,12 +5314,12 @@ namespace RB::Bodies
 					auto& fx = r.fx[i];
 					if (fx && fx->age > fx->lifetime - 1.f) KillFx(fx);
 					if (!fx) {
-						fx.reset(RE::BSTempEffectParticle::Spawn(cell, 30.f, "RealBlood\\drop.nif", m, N3(at), scale, 7, nullptr));
+						fx.reset(RE::BSTempEffectParticle::Spawn(cell, 30.f, kLook[ringKind].model, m, N3(at), scale, 7, nullptr));
 						if (!fx) continue;
 					}
 					auto* obj = fx->particleObject.get();
 					if (!obj) continue;
-					TintDrop(obj);
+					TintDrop(obj, ringKind);
 					RE::NiMatrix3 ms = m;
 					for (int k = 0; k < 3; ++k) { ms.entry[k][0] *= 1.1f; ms.entry[k][1] *= 1.9f; ms.entry[k][2] *= 0.45f; }   // a flat smear drawn down the stump
 					RE::NiTransform w;
@@ -5615,7 +5689,7 @@ namespace RB::Bodies
 			if (StumpTaken(a, at)) { Dbg("stump: {} lost '{}' - the same stump as a moment ago", a->GetName(), kLimbBones[bone]); return; }
 			Dbg("stump: {} lost '{}' (bone shrunk by a dismemberment mod), stump {:.0f} up from the feet, spurting", a->GetName(),
 				kLimbBones[bone], at.z - P3(a->GetPosition()).z);
-			SpawnDrops(at, out, out, 18, nullptr, g_stumpRng);   // the dismemberment mod draws the first spray itself
+			SpawnDrops(at, out, out, 18, nullptr, g_stumpRng, KindOf(a));   // the dismemberment mod draws the first spray itself
 			SoakStump(a, at, out);
 			if (g_stumpBleeds.size() < 32)
 				g_stumpBleeds.push_back({ a->GetHandle(), bone, 10, g_time + 0.3f, 0.32f, nullptr });
@@ -5664,7 +5738,7 @@ namespace RB::Bodies
 					if (StumpTaken(a, at)) { Dbg("stump: gore piece '{}' on {} - the same stump as a moment ago", g->name.c_str(), a->GetName()); continue; }
 					Dbg("stump: {} got gore piece '{}' (a part came off), stump {:.0f} up from the feet, spurting", a->GetName(), g->name.c_str(),
 						at.z - P3(a->GetPosition()).z);
-					SpawnDrops(at, out, out, 18, nullptr, g_stumpRng);
+					SpawnDrops(at, out, out, 18, nullptr, g_stumpRng, KindOf(a));
 					SoakStump(a, at, out);
 					if (g_stumpBleeds.size() < 32)
 						g_stumpBleeds.push_back({ a->GetHandle(), 0, 10, g_time + 0.3f, 0.32f, g });
@@ -5706,7 +5780,7 @@ namespace RB::Bodies
 				V3 at, out;
 				if (!a || !StumpPoint(a.get(), p.bone, at, out, p.piece.get())) continue;
 				const float k = float(p.left) / 10.f;
-				SpawnDrops(at, out, out, 3 + int(k * 8.f + g_stumpRng() * 4.f), nullptr, g_stumpRng);
+				SpawnDrops(at, out, out, 3 + int(k * 8.f + g_stumpRng() * 4.f), nullptr, g_stumpRng, KindOf(a.get()));
 				if (--p.left > 0) { p.next = g_time + p.gap * (0.8f + g_stumpRng() * 0.4f); p.gap *= 1.2f; keep.push_back(p); }
 			}
 			g_stumpBleeds.swap(keep);
@@ -5903,9 +5977,15 @@ namespace RB::Bodies
 
 	void SetRunTextureSet(const RE::BGSTextureSet* a_ts) { g_runTS = a_ts; }
 	void AddBruiseTextureSet(const RE::BGSTextureSet* a_ts) { g_bruise.insert(a_ts); }
-	void SetPoolTextureSet(const RE::BGSTextureSet* a_ts) { g_poolTS = a_ts; }
+	void SetWorldTextureSets(int a_kind, const RE::BGSTextureSet* const (&a_stains)[3], const RE::BGSTextureSet* a_pool, const RE::BGSTextureSet* a_wall)
+	{
+		if (a_kind < 0 || a_kind >= kKinds) return;
+		for (int i = 0; i < 3; ++i) g_splatTS[a_kind][i] = a_stains[i];
+		g_poolTS[a_kind] = a_pool;
+		g_wallTS[a_kind] = a_wall;
+	}
 	void SetCutTextureSet(const RE::BGSTextureSet* a_ts) { g_cutTS = a_ts; }
-	void SetSplatTextureSet(int a_i, const RE::BGSTextureSet* a_ts) { if (a_i >= 0 && a_i < 3) g_splatTS[a_i] = a_ts; }
+
 
 	namespace
 	{
@@ -6044,7 +6124,7 @@ namespace RB::Bodies
 				b->woundTime.push_back(b->clock);
 				b->pending.push_back({ RunPoint{ t, bc, 1.f, 0.f }, RunPoint{ t, bc, 1.f, 0.f }, fh.stage >= 3 ? 0.5f : 0.3f, true });
 				if (s.drops)
-					SpawnDrops(b->mesh.Point(t, bc), fh.fwd, fh.fwd * -1.f, 2 + int(b->rng() * 4) + fh.stage, fh.head.get(), b->rng);
+					SpawnDrops(b->mesh.Point(t, bc), fh.fwd, fh.fwd * -1.f, 2 + int(b->rng() * 4) + fh.stage, fh.head.get(), b->rng, b->kind);
 			}
 		}
 		g_faceHits.clear();
@@ -6079,7 +6159,7 @@ namespace RB::Bodies
 					const auto& sp = b.pendingSplats[done++];
 					if (sp.tri < 0 || std::size_t(sp.tri) * 3 + 2 >= b.mesh.idx.size()) continue;
 					PoseTri(b, sp.tri);   // (a splat only looks at its own triangle)
-					PaintSplatNow(b, sp.tri, sp.bc, sp.vel, sp.r);
+					PaintSplatNow(b, sp.tri, sp.bc, sp.vel, sp.r, sp.kind);
 					spent = elapsed();
 					if (spent > budget) break;
 				}
@@ -6172,9 +6252,11 @@ namespace RB::Bodies
 							// the run hangs off an edge: it leaves as a thread of falling drops
 							r.dripShown = true;
 							const V3 at = b.mesh.Point(r.tri, r.bary);
-							for (int k2 = 0; k2 < 3 && g_drops.size() < 250; ++k2)
+							for (int k2 = 0; k2 < 3 && g_drops.size() < 250; ++k2) {
 								g_drops.push_back({ at + V3{ 0, 0, -0.4f - 0.6f * k2 }, V3{ (b.rng() - 0.5f) * 6.f, (b.rng() - 0.5f) * 6.f, -20.f - 25.f * k2 },
 									0.35f + b.rng() * 0.3f, 0.f, b.geom.get() });
+								g_drops.back().kind = b.kind;
+							}
 						}
 						live |= r.alive;
 						if (r.hitEdge && !r.handed && r.age < r.lifetime * 0.95f && r.tri >= 0 && g_hops.size() < 64) {

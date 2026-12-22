@@ -20,7 +20,8 @@ namespace RB
     // Real Blood.esp texture sets that must only land on skin (local form IDs)
     constexpr std::uint32_t kSkinOnlyTXST[] = { 0x800, 0x802, 0x804, 0x806, 0x809 };  // bruises, split skin, blood runs
     constexpr std::uint32_t kRunTXST = 0x809;
-    constexpr std::uint32_t kPoolTXST = 0x80A;
+    // stains, pool, wall run of each kind of blood: red, insect, Dwarven oil
+    constexpr std::uint32_t kWorldTXST[3][5] = { { 0x80E, 0x80F, 0x810, 0x80A, 0x819 }, { 0x811, 0x812, 0x813, 0x814, 0x81A }, { 0x815, 0x816, 0x817, 0x818, 0x81B } };
     constexpr std::uint32_t kCutTXST = 0x80B;
     constexpr auto          kPlugin = "Real Blood.esp"sv;
 
@@ -148,13 +149,16 @@ namespace RB
     {
         auto* dh = RE::TESDataHandler::GetSingleton();
         if (!dh) return;
-        if (auto* pool = dh->LookupForm<RE::BGSTextureSet>(kPoolTXST, kPlugin)) Bodies::SetPoolTextureSet(pool);
-        else SKSE::log::warn("pool texture set not found");
         if (auto* cut = dh->LookupForm<RE::BGSTextureSet>(kCutTXST, kPlugin)) Bodies::SetCutTextureSet(cut);
         else SKSE::log::warn("cut texture set not found");
-        for (int i = 0; i < 3; ++i) {
-            if (auto* sp = dh->LookupForm<RE::BGSTextureSet>(0x80E + i, kPlugin)) Bodies::SetSplatTextureSet(i, sp);
-            else SKSE::log::warn("stain texture set {:03X} not found", 0x80E + i);
+        for (int k = 0; k < 3; ++k) {
+            const RE::BGSTextureSet* ts[5]{};
+            for (int i = 0; i < 5; ++i) {
+                ts[i] = dh->LookupForm<RE::BGSTextureSet>(kWorldTXST[k][i], kPlugin);
+                if (!ts[i]) SKSE::log::warn("world blood texture set {:03X} not found - is Real Blood.esp up to date?", kWorldTXST[k][i]);
+            }
+            const RE::BGSTextureSet* const stains[3] = { ts[0], ts[1], ts[2] };
+            Bodies::SetWorldTextureSets(k, stains, ts[3], ts[4]);
         }
         for (auto id : kSkinOnlyTXST) {
             if (auto* ts = dh->LookupForm<RE::BGSTextureSet>(id, kPlugin)) {
