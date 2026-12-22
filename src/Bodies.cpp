@@ -3155,6 +3155,7 @@ namespace RB::Bodies
 			RE::NiPointer<RE::NiAVObject> obj;
 		};
 		std::vector<Landing>                           g_landings;
+		void WorldProbe(RE::NiAVObject* a_obj, const V3& a_at, const V3& a_n);
 		std::vector<WorldRun>                          g_runs;
 		std::vector<Pool>                              g_pools;
 		std::unordered_map<std::uint64_t, Cell>        g_wallCells, g_floorCells;
@@ -3422,6 +3423,7 @@ namespace RB::Bodies
 					h.ref ? fmt::format("{:08X}", h.ref->GetFormID()) : std::string("land"), n.x, n.y, n.z, across, lengthwise, std::asin(c) * 57.3f,
 					dup ? "merged into the one under it" : (res == -1 ? "refused by the engine" : fmt::format("placed (result {})", res)));
 			}
+			WorldProbe(obj, h.p, n);
 			// wall runs and pools grow from what lands
 			if (s.wallRuns || s.pools) {
 				d.at<float>(kWidth) = base;
@@ -3511,12 +3513,62 @@ namespace RB::Bodies
 			return true;
 		}
 
+		// ---- world blood like the bodies' (planned): what the struck world piece looks like to us. Logged once for
+		// each piece blood lands on (up to 40): whether its vertices can be read on the CPU, and whether its texture
+		// repeats across it (UVs far outside 0..1), which decides how blood can be kept on it.
+		void WorldProbe(RE::NiAVObject* a_obj, const V3& a_at, const V3& a_n)
+		{
+			static std::unordered_set<const void*> seen;
+			if (!a_obj || seen.size() >= 40) return;
+			RE::BSTriShape* best = nullptr;
+			float bd = 1e30f;
+			int shapes = 0;
+			RE::BSVisit::TraverseScenegraphGeometries(a_obj, [&](RE::BSGeometry* g) {
+				auto* t = g ? g->AsTriShape() : nullptr;
+				if (!t) return RE::BSVisit::BSVisitControl::kContinue;
+				++shapes;
+				const float d = len(P3(t->worldBound.center) - a_at) - t->worldBound.radius;
+				if (d < bd) { bd = d; best = t; }
+				return RE::BSVisit::BSVisitControl::kContinue;
+			});
+			if (!best || !seen.insert(best).second) return;
+			auto& gd = best->GetGeometryRuntimeData();
+			auto* rd = gd.rendererData;
+			const auto& td = best->GetTrishapeRuntimeData();
+			using VF = RE::BSGraphics::Vertex;
+			const auto vd = rd ? rd->vertexDesc : gd.vertexDesc;
+			const std::uint64_t desc = *reinterpret_cast<const std::uint64_t*>(&vd);
+			const std::uint32_t stride = std::uint32_t(desc & 0xF) * 4;
+			float u0 = 1e30f, u1 = -1e30f, v0 = 1e30f, v1 = -1e30f;
+			const bool cpu = rd && rd->rawVertexData && rd->rawIndexData;
+			if (cpu && vd.HasFlag(VF::VF_UV) && stride) {
+				const auto oT = vd.GetAttributeOffset(VF::VA_TEXCOORD0);
+				for (std::uint32_t v = 0; v < td.vertexCount; ++v) {
+					const auto* h = reinterpret_cast<const std::uint16_t*>(rd->rawVertexData + std::size_t(v) * stride + oT);
+					const float u = Half(h[0]), w = Half(h[1]);
+					if (!std::isfinite(u) || !std::isfinite(w)) continue;
+					u0 = std::min(u0, u); u1 = std::max(u1, u); v0 = std::min(v0, w); v1 = std::max(v1, w);
+				}
+			}
+			std::string chain;
+			for (RE::NiAVObject* o = best->parent; o && chain.size() < 120; o = o->parent)
+				chain += fmt::format(" < '{}'", o->name.c_str() ? o->name.c_str() : "");
+			spdlog::info("world probe: blood landed on '{}' ({} shapes under '{}'): {} vertices, {} triangles, skinned {}, dynamic {}, "
+				"vertices on the CPU {}, uv {}, normals {}, full precision {}, radius {:.0f}, surface normal ({:.2f} {:.2f} {:.2f}), "
+				"uv range u {:.2f}..{:.2f} v {:.2f}..{:.2f}, parents{}",
+				best->name.c_str() ? best->name.c_str() : "", shapes, a_obj->name.c_str() ? a_obj->name.c_str() : "", td.vertexCount, td.triangleCount,
+				gd.skinInstance ? "yes" : "no", best->AsDynamicTriShape() ? "yes" : "no", cpu ? "yes" : "no",
+				vd.HasFlag(VF::VF_UV) ? "yes" : "no", vd.HasFlag(VF::VF_NORMAL) ? "yes" : "no", vd.HasFlag(VF::VF_FULLPREC) ? "yes" : "no",
+				best->worldBound.radius, a_n.x, a_n.y, a_n.z, u0 < 1e29f ? u0 : 0.f, u1 > -1e29f ? u1 : 0.f, v0 < 1e29f ? v0 : 0.f, v1 > -1e29f ? v1 : 0.f, chain);
+		}
+
 		void ProcessLandings()
 		{
 			for (auto& L : g_landings) {
 				V3 n;
 				if (!L.obj || !SurfaceNormal(L.d, n))
 					continue;
+				WorldProbe(L.obj.get(), L.d.at<V3>(kOrigin), n);
 				L.d.at<V3>(kNormal) = n;
 				// Collect() expects the object pointer in the data
 				L.d.at<RE::NiAVObject*>(kAvObj) = L.obj.get();
