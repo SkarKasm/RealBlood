@@ -1822,23 +1822,31 @@ namespace RB::Bodies
 			return id >= 0x848 && id <= 0x84B;
 		}
 
-		Body* GetBody(RE::BSTriShape* tri)
+		// a_stump: a dismemberment mod's stump piece. Those get room past uMaxBodies (the body pieces already
+		// bleeding at a fight fill it, and then no stump took a ring), and a failed reading is tried again later
+		// (a stump piece can be read the moment it appears, before its bones have settled)
+		const char* g_getBodyWhy = "";
+		Body* GetBody(RE::BSTriShape* tri, bool a_stump = false)
 		{
 			static std::unordered_set<const void*> failed2;
-			if (failed2.contains(tri))
-				return nullptr;
+			static std::unordered_map<const void*, int> stumpTries;
+			g_getBodyWhy = "";
+			if (failed2.contains(tri)) { g_getBodyWhy = "it failed to read before"; return nullptr; }
 			if (tri && tri->name.c_str() && (std::string_view(tri->name.c_str()) == "RealBlood Sheet" || std::string_view(tri->name.c_str()) == "RealBlood Wound"))
 				return nullptr;   // our own red layer: paint the piece under it instead
 			auto it = g_bodies.find(tri);
 			if (it != g_bodies.end())
 				return it->second.get();
-			if (g_bodies.size() >= s.maxBodies)
-				return nullptr;
+			if (g_bodies.size() >= s.maxBodies + (a_stump ? 24u : 0u)) { g_getBodyWhy = "too many body pieces bleeding already"; return nullptr; }
 			auto b = std::make_unique<Body>();
 			b->geom = RE::NiPointer<RE::BSTriShape>(tri);
 			b->rng.s = 0x9E3779B1u ^ std::uint32_t(reinterpret_cast<std::uintptr_t>(tri));
 			if (!Build(*b)) {
-				failed2.insert(tri);
+				g_getBodyWhy = "its skin data could not be read";
+				if (a_stump) {
+					if (stumpTries.size() > 512) stumpTries.clear();
+					if (++stumpTries[tri] >= 6) failed2.insert(tri);
+				} else failed2.insert(tri);
 				return nullptr;
 			}
 			return g_bodies.emplace(tri, std::move(b)).first->second.get();
@@ -2157,7 +2165,7 @@ namespace RB::Bodies
 		void SpawnDrops(const V3& at, const V3& n, const V3& attack, int count, const void* skip, Rng& rng)
 		{
 			const V3 t = norm(attack - n * dot(attack, n));
-			for (int i = 0; i < count && g_drops.size() < 400; ++i) {
+			for (int i = 0; i < count && g_drops.size() < 250; ++i) {
 				const float roll = rng();
 				if (roll < 0.35f) {
 					// weak: dribbles out and falls back onto the wounded person themselves
@@ -2314,8 +2322,9 @@ namespace RB::Bodies
 			if (auto* pl = RE::ProcessLists::GetSingleton())
 				for (auto& h : pl->highActorHandles)
 					if (auto a = h.get()) addActor(a.get());
-			const float hstep = 1.f / 60.f;
-			const int steps = std::max(1, int(std::lround(dt * 60.f)));
+			// at most 4 steps a frame (long frames take longer steps): 15 steps a drop on a slow frame made the next slower
+			const int steps = std::clamp(int(std::lround(dt * 60.f)), 1, 4);
+			const float hstep = dt / float(steps);
 			// a time budget: with many drops in the air a slow frame must not make the next one slower still
 			// (drops past the budget just wait for the next frame, starting with the ones that waited this time)
 			using DropClock = std::chrono::steady_clock;
@@ -2326,7 +2335,7 @@ namespace RB::Bodies
 			bool overBudget = false;
 			for (std::size_t di = 0; di < nDrops; ++di) {
 				auto& d = g_drops[(s_dropFirst + di) % nDrops];
-				if (!overBudget && (di & 7) == 0 && di && DropClock::now() - dropStart > budget) {
+				if (!overBudget && di && DropClock::now() - dropStart > budget) {
 					overBudget = true;
 					s_dropFirst = (s_dropFirst + di) % nDrops;
 					Dbg("drops: over the {:.1f} ms budget after {} of {} drops", s.dropBudgetMs, di, nDrops);
@@ -4899,6 +4908,34 @@ namespace RB::Bodies
 			return int(ring.size());
 		}
 
+		// stump pieces that could not be read the moment they appeared: tried again every quarter second
+		struct StumpRetry { RE::NiPointer<RE::BSTriShape> piece; RE::ActorHandle actor; float next; int left; };
+		std::vector<StumpRetry> g_stumpRetries;
+		V3 OutOfBody(RE::Actor* a, const V3& at);
+		void StepStumpRetries()
+		{
+			if (g_stumpRetries.empty()) return;
+			std::vector<StumpRetry> keep;
+			for (auto& r : g_stumpRetries) {
+				if (r.next > g_time) { keep.push_back(r); continue; }
+				auto aref = r.actor.get();
+				auto* t = r.piece.get();
+				bool shown = aref && t && t->parent;
+				for (RE::NiAVObject* o = t; shown && o; o = o->parent)
+					if (o->GetFlags().any(RE::NiAVObject::Flag::kHidden) || o->GetAppCulled()) shown = false;
+				if (!shown) continue;
+				Body* sb = GetBody(t, true);
+				if (sb && Pose(*sb)) {
+					const int n = RingOnCap(*sb, OutOfBody(aref.get(), P3(t->worldBound.center)));
+					Dbg("stump: stump piece '{}' read on a later try: blood ring on its cut face ({} rim triangles)", t->name.c_str(), n);
+					continue;
+				}
+				if (--r.left > 0) { r.next = g_time + 0.25f; keep.push_back(r); }
+				else Dbg("stump: stump piece '{}' could not be read after several tries ({}) - no blood on it", t->name.c_str(), sb ? "its bones are not there" : g_getBodyWhy);
+			}
+			g_stumpRetries.swap(keep);
+		}
+
 		void SoakStump(RE::Actor* a, const V3& a_at, const V3& a_out)
 		{
 			auto* root = a ? a->Get3D(false) : nullptr;
@@ -4961,14 +4998,23 @@ namespace RB::Bodies
 					for (auto& ch : nm) ch = char(std::tolower(static_cast<unsigned char>(ch)));
 					if (nm.starts_with("realblood")) return RE::BSVisit::BSVisitControl::kContinue;
 					if (!IsGorePiece(t) && nm.find("stump") == std::string::npos) return RE::BSVisit::BSVisitControl::kContinue;
+					// the severed head's own gore ('Head:Human:Male:Gore') is not the body's stump
+					if (nm.find("head") != std::string::npos && nm.find("neck") == std::string::npos) return RE::BSVisit::BSVisitControl::kContinue;
 					for (RE::NiAVObject* o = t; o; o = o->parent)
 						if (o->GetFlags().any(RE::NiAVObject::Flag::kHidden) || o->GetAppCulled()) return RE::BSVisit::BSVisitControl::kContinue;
 					const V3 c = P3(t->worldBound.center);
 					const float d = len(c - at);
 					if (d > t->worldBound.radius + 16.f) return RE::BSVisit::BSVisitControl::kContinue;
 					if (headAway && len(c - headAt) < d) return RE::BSVisit::BSVisitControl::kContinue;   // the severed head's own
-					Body* sb = GetBody(t);
-					if (!sb || !Pose(*sb)) { Dbg("stump: stump piece '{}' could not be read - no blood on it", t->name.c_str()); return RE::BSVisit::BSVisitControl::kContinue; }
+					Body* sb = GetBody(t, true);
+					if (!sb || !Pose(*sb)) {
+						const char* why = sb ? "its bones are not there" : g_getBodyWhy;
+						if (g_stumpRetries.size() < 32) {
+							g_stumpRetries.push_back({ RE::NiPointer<RE::BSTriShape>(t), a->GetHandle(), g_time + 0.25f, 6 });
+							Dbg("stump: stump piece '{}' could not be read yet ({}) - trying again shortly", t->name.c_str(), why);
+						} else Dbg("stump: stump piece '{}' could not be read ({}) - no blood on it", t->name.c_str(), why);
+						return RE::BSVisit::BSVisitControl::kContinue;
+					}
 					const int n = RingOnCap(*sb, out);
 					Dbg("stump: blood ring on the cut face of stump piece '{}' ({} rim triangles, {} triangles in all)", t->name.c_str(), n, sb->mesh.TriCount());
 					if (n) ++pieces;
@@ -5543,7 +5589,7 @@ namespace RB::Bodies
 							// the run hangs off an edge: it leaves as a thread of falling drops
 							r.dripShown = true;
 							const V3 at = b.mesh.Point(r.tri, r.bary);
-							for (int k2 = 0; k2 < 3 && g_drops.size() < 400; ++k2)
+							for (int k2 = 0; k2 < 3 && g_drops.size() < 250; ++k2)
 								g_drops.push_back({ at + V3{ 0, 0, -0.4f - 0.6f * k2 }, V3{ (b.rng() - 0.5f) * 6.f, (b.rng() - 0.5f) * 6.f, -20.f - 25.f * k2 },
 									0.35f + b.rng() * 0.3f, 0.f, b.geom.get() });
 						}
@@ -5577,6 +5623,7 @@ namespace RB::Bodies
 		g_prof.Mark("hops+mirrors");
 		StepDrops(a_dt);
 		UpdateCapRings();
+		StepStumpRetries();
 		g_prof.Mark("drops");
 		++g_frame;
 	}
