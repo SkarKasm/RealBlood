@@ -3167,6 +3167,7 @@ namespace RB::Bodies
 			bool                heavy, blade, ranged = false;
 			float               t0 = 0.f;      // when the hit happened
 			bool                hasPos = false; // arrows: where the projectile was when it hit
+			bool                counted = false; // arrows: already checked against repeat hit events
 			V3                  pos{}, vel{};
 		};
 		std::vector<LateHit> g_lateHits;
@@ -3242,7 +3243,7 @@ namespace RB::Bodies
 		{
 			std::scoped_lock l(g_impactLock);
 			for (auto it = g_arrowImpacts.rbegin(); it != g_arrowImpacts.rend(); ++it) {
-				if (g_time - it->t > 0.5f) break;
+				if (g_time - it->t > 1.0f) break;
 				auto r = it->target.get();
 				if (r.get() == a_victim) {
 					a_at = it->at; a_vel = it->vel; a_shooter = it->shooter;
@@ -3833,7 +3834,8 @@ namespace RB::Bodies
 				if (!victim) continue;
 				auto aref = lh.attacker.get();
 				auto* attacker = aref ? aref->As<RE::Actor>() : nullptr;
-				if (lh.ranged) {
+				if (lh.ranged && !lh.counted) {
+					lh.counted = true;
 					// one wound per arrow: a second hit event from the same arrow, frames later, adds nothing
 					std::erase_if(g_recentArrowHits, [](const RecentArrowHit& r) { return g_time - r.t > 0.25f || g_time < r.t; });
 					bool again = false;
@@ -3858,6 +3860,9 @@ namespace RB::Bodies
 					}
 					Dbg("arrow: the game's impact at ({:.0f} {:.0f} {:.0f}), flying {:.0f} units/s", lh.pos.x, lh.pos.y, lh.pos.z, len(lh.vel));
 				}
+				// the game's impact can be reported a few frames after the hit: wait for it (up to 0.3 s) rather
+				// than guess the spot from the shooter's line of sight
+				if (lh.ranged && !lh.hasPos && g_time - lh.t0 < 0.3f) { keep.push_back(lh); continue; }
 				if (lh.ranged && !lh.hasPos) {
 					// the arrow itself: the newest arrow the shooter fired that is at the victim now (stuck in them)
 					if (auto* pm = RE::Projectile::Manager::GetSingleton(); pm && attacker) {
@@ -3910,10 +3915,19 @@ namespace RB::Bodies
 						bool ok = false;
 						if (lh.hasPos) {
 							dir = len(lh.vel) > 10.f ? norm(lh.vel) : ShooterDir(attacker, lh.pos);
-							if (len(dir) > 0.5f) ok = AlongRay(victim, lh.pos, dir, -45.f, 15.f, 1.5f, at, gap);
-							Dbg("arrow: projectile found at ({:.0f} {:.0f} {:.0f}), speed {:.0f} -> body {} ({:.1f})", lh.pos.x, lh.pos.y, lh.pos.z, len(lh.vel), ok ? "found" : "not found", gap);
-							// the ray along it missed (its facing is rough once it is stuck): the body nearest the arrow
-							// itself, not a guess aimed from the shooter at the middle of the body
+							// 1) where the arrow is: the body surface right at its point (the game's impact, or the stuck arrow)
+							auto* vroot = victim->Get3D(false);
+							float nearDist = 99.f;
+							if (vroot && NearestPiece(vroot, lh.pos, 10.f, nearDist) && nearDist < 10.f) {
+								at = lh.pos; gap = nearDist; ok = true;
+								Dbg("arrow: wound where the arrow struck ({:.0f} {:.0f} {:.0f}), {:.1f} units from the body", lh.pos.x, lh.pos.y, lh.pos.z, nearDist);
+							}
+							// 2) a little way along its own flight, either side of that point (never back up the shooter's line)
+							if (!ok && len(dir) > 0.5f) {
+								ok = AlongRay(victim, lh.pos, dir, -12.f, 12.f, 1.f, at, gap);
+								Dbg("arrow: along its flight from ({:.0f} {:.0f} {:.0f}) -> body {} ({:.1f})", lh.pos.x, lh.pos.y, lh.pos.z, ok ? "found" : "not found", gap);
+							}
+							// 3) the body nearest the arrow itself, not a guess aimed from the shooter at the middle of the body
 							if (!ok) { at = lh.pos; gap = 27.f; ok = true; Dbg("arrow: wound at the body nearest the arrow"); }
 						}
 						if (!ok && attacker) {
@@ -3922,7 +3936,7 @@ namespace RB::Bodies
 							const V3 c = root ? P3(root->worldBound.center) : P3(victim->GetPosition());
 							dir = norm(c - from);
 							ok = AlongRay(victim, from, dir, 0.f, len(c - from) + 60.f, 3.f, at, gap);
-							Dbg("arrow: no projectile - aimed from the shooter ({})", ok ? "found" : "not found");
+							Dbg("arrow: no impact and no arrow found - aimed from the shooter's eyes at the middle of the body ({})", ok ? "found" : "not found");
 						}
 						if (ok) BladeWound(victim, at, dir * 400.f, false, false, gap + 3.f, "arrow");
 						lw = g_actorLastWound.find(victim->GetFormID());
