@@ -3132,39 +3132,86 @@ namespace RB::Bodies
 
 		// ---- where arrows really struck: the game's own impact (ArrowProjectile::AddImpact, vtable 0xBD) gives the
 		// point and the flight velocity; a ranged hit takes them from here instead of searching for the arrow after
-		struct ArrowImpact { RE::ObjectRefHandle target; V3 at, vel; float t; };
+		struct ArrowImpact { RE::ObjectRefHandle target, shooter, arrow; V3 at, vel; float t; };
 		std::mutex               g_impactLock;
 		std::vector<ArrowImpact> g_arrowImpacts;
+		// each arrow wounds once: the game can report one arrow's impact more than once (and a stuck arrow stays
+		// near the body), so every arrow that has been turned into a wound, or reported, is remembered for a while
+		struct SeenArrow { RE::ObjectRefHandle arrow; float t; };
+		std::vector<SeenArrow> g_seenArrows;   // under g_impactLock
+		constexpr float        kArrowMemory = 3.f;
+		bool ArrowSeenLocked(const RE::ObjectRefHandle& a_arrow)
+		{
+			if (!a_arrow) return false;
+			std::erase_if(g_seenArrows, [](const SeenArrow& a) { return g_time - a.t > kArrowMemory || g_time < a.t; });
+			for (auto& a : g_seenArrows)
+				if (a.arrow == a_arrow) return true;
+			return false;
+		}
+		void MarkArrowLocked(const RE::ObjectRefHandle& a_arrow)
+		{
+			if (!a_arrow || ArrowSeenLocked(a_arrow)) return;
+			if (g_seenArrows.size() > 64) g_seenArrows.erase(g_seenArrows.begin());
+			g_seenArrows.push_back({ a_arrow, g_time });
+		}
+
+		constexpr float kStoppedArrow = 50.f;   // units/s: slower than this, an arrow's velocity says nothing about its flight
+		// the way an arrow flew, when its own velocity has dropped to nothing: from the shooter's eyes to where it struck
+		V3 ShooterDir(RE::Actor* a_shooter, const V3& a_at)
+		{
+			if (!a_shooter) return {};
+			const V3 d = a_at - P3(a_shooter->GetLookingAtLocation());
+			return len(d) > 1.f ? norm(d) : V3{};
+		}
+
 		struct ArrowImpactHook
 		{
 			static void thunk(RE::Projectile* a_this, RE::TESObjectREFR* a_ref, const RE::NiPoint3& a_loc, const RE::NiPoint3& a_vel,
 				RE::hkpCollidable* a_col, std::int32_t a_6, std::uint32_t a_7)
 			{
+				// the arrow's own flight, read before the game stops it
+				V3 flight{};
+				RE::ObjectRefHandle shooter, arrow;
+				try {
+					if (a_this) {
+						auto& rd = a_this->GetProjectileRuntimeData();
+						flight = P3(rd.velocity);
+						shooter = rd.shooter;
+						arrow = a_this->GetHandle();
+					}
+				} catch (...) {}
 				func(a_this, a_ref, a_loc, a_vel, a_col, a_6, a_7);
 				try {
 					if (a_ref && a_ref->As<RE::Actor>()) {
 						std::scoped_lock l(g_impactLock);
+						if (ArrowSeenLocked(arrow)) return;   // this arrow has already been reported
+						MarkArrowLocked(arrow);
+						V3 v = P3(a_vel);
+						if (len(v) < kStoppedArrow && len(flight) >= kStoppedArrow) v = flight;
 						if (g_arrowImpacts.size() > 32) g_arrowImpacts.erase(g_arrowImpacts.begin());
-						g_arrowImpacts.push_back({ a_ref->GetHandle(), P3(a_loc), P3(a_vel), g_time });
+						g_arrowImpacts.push_back({ a_ref->GetHandle(), shooter, arrow, P3(a_loc), v, g_time });
 					}
 				} catch (...) {}
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
 		};
-		bool TakeArrowImpact(RE::Actor* a_victim, V3& a_at, V3& a_vel)
+		bool TakeArrowImpact(RE::Actor* a_victim, V3& a_at, V3& a_vel, RE::ObjectRefHandle& a_shooter)
 		{
 			std::scoped_lock l(g_impactLock);
 			for (auto it = g_arrowImpacts.rbegin(); it != g_arrowImpacts.rend(); ++it) {
 				if (g_time - it->t > 0.5f) break;
 				auto r = it->target.get();
 				if (r.get() == a_victim) {
-					a_at = it->at; a_vel = it->vel;
+					a_at = it->at; a_vel = it->vel; a_shooter = it->shooter;
 					g_arrowImpacts.erase(std::next(it).base());
 					return true;
 				}
 			}
 			return false;
 		}
+		// ranged hits already turned into a wound (one arrow can send more than one hit event, some frames apart)
+		struct RecentArrowHit { RE::ObjectRefHandle target; float t; };
+		std::vector<RecentArrowHit> g_recentArrowHits;
 		struct FistHit
 		{
 			RE::ObjectRefHandle target;
@@ -3743,10 +3790,29 @@ namespace RB::Bodies
 				if (!victim) continue;
 				auto aref = lh.attacker.get();
 				auto* attacker = aref ? aref->As<RE::Actor>() : nullptr;
-				if (lh.ranged && !lh.hasPos && TakeArrowImpact(victim, lh.pos, lh.vel)) {
+				if (lh.ranged) {
+					// one wound per arrow: a second hit event from the same arrow, frames later, adds nothing
+					std::erase_if(g_recentArrowHits, [](const RecentArrowHit& r) { return g_time - r.t > 0.25f || g_time < r.t; });
+					bool again = false;
+					for (auto& r : g_recentArrowHits)
+						if (r.target == lh.target && std::fabs(r.t - lh.t0) < 0.15f) { again = true; break; }
+					if (again) { Dbg("arrow: second hit event from the same arrow - skipped"); continue; }
+					g_recentArrowHits.push_back({ lh.target, lh.t0 });
+				}
+				RE::ObjectRefHandle impactShooter;
+				if (lh.ranged && !lh.hasPos && TakeArrowImpact(victim, lh.pos, lh.vel, impactShooter)) {
 					lh.hasPos = true;
-					// (the impact's velocity is the arrow's after it stopped: its flight is from the shooter)
-					if (len(lh.vel) < 50.f && attacker) lh.vel = norm(lh.pos - P3(attacker->GetLookingAtLocation())) * 1000.f;
+					// the hit event can come without its cause (or with the wrong one): the arrow's own shooter
+					if (!attacker) {
+						aref = impactShooter.get();
+						attacker = aref ? aref->As<RE::Actor>() : nullptr;
+					}
+					// (the impact's velocity can be the arrow's after it stopped: its flight is from the shooter)
+					if (len(lh.vel) < kStoppedArrow) {
+						const V3 d = ShooterDir(attacker, lh.pos);
+						lh.vel = len(d) > 0.5f ? d * 1000.f : V3{};
+						Dbg("arrow: impact speed near zero - flight taken from the shooter ({})", len(d) > 0.5f ? "found" : "no shooter");
+					}
 					Dbg("arrow: the game's impact at ({:.0f} {:.0f} {:.0f}), flying {:.0f} units/s", lh.pos.x, lh.pos.y, lh.pos.z, len(lh.vel));
 				}
 				if (lh.ranged && !lh.hasPos) {
@@ -3756,26 +3822,34 @@ namespace RB::Bodies
 						const V3 c = r3 ? P3(r3->worldBound.center) : P3(victim->GetPosition());
 						const float reach = (r3 ? r3->worldBound.radius : 60.f) + 40.f;
 						float bestLive = 1e30f;
-						RE::BSSpinLockGuard guard(pm->projectileLock);
-						for (auto* list : { &pm->limited, &pm->unlimited, &pm->pending })
-							for (auto& ph : *list) {
-								auto pp = ph.get();
-								auto* pr = pp.get();
-								if (!pr || !pr->As<RE::ArrowProjectile>()) continue;
-								auto& rd = pr->GetProjectileRuntimeData();
-								if (rd.shooter.get().get() != attacker) continue;
-								const V3 at = P3(pr->GetPosition());
-								if (len(at - c) > reach || rd.livingTime > bestLive) continue;
-								bestLive = rd.livingTime;
-								V3 v = P3(rd.velocity);
-								if (len(v) < 10.f) {   // stuck: its facing is the way it went in
-									const float ax = pr->GetAngleX(), az = pr->GetAngleZ();
-									v = V3{ std::sin(az) * std::cos(ax), std::cos(az) * std::cos(ax), -std::sin(ax) } * 1000.f;
+						RE::ObjectRefHandle chosen;
+						{
+							RE::BSSpinLockGuard guard(pm->projectileLock);
+							std::scoped_lock il(g_impactLock);
+							for (auto* list : { &pm->limited, &pm->unlimited, &pm->pending })
+								for (auto& ph : *list) {
+									auto pp = ph.get();
+									auto* pr = pp.get();
+									if (!pr || !pr->As<RE::ArrowProjectile>()) continue;
+									auto& rd = pr->GetProjectileRuntimeData();
+									if (rd.shooter.get().get() != attacker) continue;
+									const RE::ObjectRefHandle self = pr->GetHandle();
+									if (ArrowSeenLocked(self)) continue;   // an arrow that already made its wound (stuck in them from before)
+									const V3 at = P3(pr->GetPosition());
+									if (len(at - c) > reach || rd.livingTime > bestLive) continue;
+									bestLive = rd.livingTime;
+									V3 v = P3(rd.velocity);
+									if (len(v) < 10.f) {   // stuck: its facing is the way it went in
+										const float ax = pr->GetAngleX(), az = pr->GetAngleZ();
+										v = V3{ std::sin(az) * std::cos(ax), std::cos(az) * std::cos(ax), -std::sin(ax) } * 1000.f;
+									}
+									lh.pos = at;
+									lh.vel = v;
+									lh.hasPos = true;
+									chosen = self;
 								}
-								lh.pos = at;
-								lh.vel = v;
-								lh.hasPos = true;
-							}
+							MarkArrowLocked(chosen);
+						}
 					}
 				}
 				if (lh.ranged) {
@@ -3786,7 +3860,7 @@ namespace RB::Bodies
 						float gap = 99.f;
 						bool ok = false;
 						if (lh.hasPos) {
-							dir = len(lh.vel) > 10.f ? norm(lh.vel) : (attacker ? norm(lh.pos - P3(attacker->GetLookingAtLocation())) : V3{});
+							dir = len(lh.vel) > 10.f ? norm(lh.vel) : ShooterDir(attacker, lh.pos);
 							if (len(dir) > 0.5f) ok = AlongRay(victim, lh.pos, dir, -45.f, 15.f, 1.5f, at, gap);
 							Dbg("arrow: projectile found at ({:.0f} {:.0f} {:.0f}), speed {:.0f} -> body {} ({:.1f})", lh.pos.x, lh.pos.y, lh.pos.z, len(lh.vel), ok ? "found" : "not found", gap);
 							// the ray along it missed (its facing is rough once it is stuck): the body nearest the arrow
