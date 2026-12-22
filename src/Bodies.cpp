@@ -4529,7 +4529,7 @@ namespace RB::Bodies
 		}
 
 		// the dismemberment mod's cap over the cut (the flesh-coloured end of the neck or limb), nearest the stump
-		RE::BSTriShape* FindCap(RE::NiAVObject* root, const V3& at, float reach)
+		RE::BSTriShape* FindCap(RE::NiAVObject* root, const V3& at, float reach, const V3* awayFrom = nullptr)
 		{
 			RE::BSTriShape* best = nullptr;
 			float bd = reach;
@@ -4539,10 +4539,64 @@ namespace RB::Bodies
 				for (RE::NiAVObject* o = t; o; o = o->parent)
 					if (o->GetFlags().any(RE::NiAVObject::Flag::kHidden) || o->GetAppCulled()) return RE::BSVisit::BSVisitControl::kContinue;
 				const float d = len(P3(t->worldBound.center) - at);
+				// (the cap on the part that came off, like the severed head's own cap, is not the stump's)
+				if (awayFrom && len(P3(t->worldBound.center) - *awayFrom) < d) return RE::BSVisit::BSVisitControl::kContinue;
 				if (d < bd) { bd = d; best = t; }
 				return RE::BSVisit::BSVisitControl::kContinue;
 			});
 			return best;
+		}
+
+		// the cut face of a stump's cap: the end of the cap that faces away from the body. It is soaked, its edge
+		// gets a ring of blood, and long runs leave from that edge down the cap and on over the body and clothes
+		// (the neck: down onto the chest)
+		int RingOnCap(Body& cb, const V3& dir)
+		{
+			const auto nt = cb.mesh.TriCount();
+			if (!nt || cb.mesh.adj.size() < nt) return 0;
+			float lo = 1e30f, hi = -1e30f;
+			for (auto& p : cb.mesh.pos) { const float d = dot(p, dir); lo = std::min(lo, d); hi = std::max(hi, d); }
+			if (!(hi > lo)) return 0;
+			const V3 ctr{ 1.f / 3, 1.f / 3, 1.f / 3 };
+			std::vector<std::uint8_t> top(nt, 0);
+			for (std::uint32_t k = 0; k < nt; ++k) {
+				const auto i0 = cb.mesh.idx[k * 3], i1 = cb.mesh.idx[k * 3 + 1], i2 = cb.mesh.idx[k * 3 + 2];
+				V3 n = cross(cb.mesh.pos[i1] - cb.mesh.pos[i0], cb.mesh.pos[i2] - cb.mesh.pos[i0]);
+				if (len(n) < 1e-5f) continue;
+				n = norm(n);
+				if (dot(n, cb.mesh.nrm[i0] + cb.mesh.nrm[i1] + cb.mesh.nrm[i2]) < 0.f) n = n * -1.f;
+				const float h = dot(cb.mesh.Point(std::int32_t(k), ctr), dir);
+				if (h > lo + 0.55f * (hi - lo) && dot(n, dir) > 0.3f) top[k] = 1;
+			}
+			std::vector<std::int32_t> face, rim;
+			for (std::uint32_t k = 0; k < nt; ++k) {
+				if (!top[k]) continue;
+				face.push_back(std::int32_t(k));
+				for (int e = 0; e < 3; ++e) {
+					const int nb = cb.mesh.adj[k][e];
+					if (nb < 0 || !top[nb]) { rim.push_back(std::int32_t(k)); break; }
+				}
+			}
+			if (face.empty()) return 0;
+			if (rim.empty()) rim = face;
+			const std::size_t fs = std::max<std::size_t>(1, face.size() / 80);
+			for (std::size_t i = 0; i < face.size(); i += fs)
+				PaintSplat(cb, face[i], ctr, dir * -20.f, 1.6f + cb.rng() * 0.6f);
+			const std::size_t rs = std::max<std::size_t>(1, rim.size() / 80);
+			for (std::size_t i = 0; i < rim.size(); i += rs) {
+				const V3 jit{ (cb.rng() - 0.5f) * 12.f, (cb.rng() - 0.5f) * 12.f, -10.f };
+				PaintSplat(cb, rim[i], ctr, dir * -25.f + jit, 1.8f + cb.rng() * 0.8f);
+			}
+			const std::size_t nw = std::min<std::size_t>(5, rim.size());
+			for (std::size_t i = 0; i < nw; ++i) {
+				cb.wounds.push_back(MakeWound(rim[(i * rim.size()) / nw], ctr, 2.6f, true, cb.rng));
+				for (auto& r : cb.wounds.back().runs) { r.lifetime *= 1.8f; r.speed *= 1.2f; }
+				cb.emits.emplace_back(cb.wounds.back().runs.size());
+				cb.woundTime.push_back(cb.clock);
+			}
+			cb.wantSheet = true;
+			cb.idle = 0.f;
+			return int(rim.size());
 		}
 
 		// the rim of the cap: its open edge (where it meets the skin), world points
@@ -4606,12 +4660,49 @@ namespace RB::Bodies
 			return int(ring.size());
 		}
 
-		void SoakStump(RE::Actor* a, const V3& at, const V3& out)
+		void SoakStump(RE::Actor* a, const V3& a_at, const V3& a_out)
 		{
 			auto* root = a ? a->Get3D(false) : nullptr;
 			if (!root) return;
-			// 1) the cut itself: the ring goes where the dismemberment mod's cap meets the skin
-			if (auto* cap = FindCap(root, at, 24.f)) {
+			V3 at = a_at, out = a_out;
+			// a neck stump: the body's side of the cut, not the severed head (which can still hang off the same body)
+			V3 bodyAt = at, bodyOut = out, headAt{};
+			bool neck = false;
+			{
+				auto* headN = root->GetObjectByName("NPC Head [Head]");
+				auto* neckN = root->GetObjectByName("NPC Neck [Neck]");
+				auto* sp2 = root->GetObjectByName("NPC Spine2 [Spn2]");
+				auto* sp1 = root->GetObjectByName("NPC Spine1 [Spn1]");
+				if (sp2 && (headN || neckN)) {
+					const V3 c = P3(sp2->world.translate);
+					const V3 nk = neckN ? P3(neckN->world.translate) : c;
+					headAt = headN ? P3(headN->world.translate) : nk;
+					if (len(at - nk) < 25.f || len(at - headAt) < 25.f) {
+						neck = true;
+						const V3 up = sp1 && len(c - P3(sp1->world.translate)) > 1e-3f ? norm(c - P3(sp1->world.translate)) : V3{ 0, 0, 1 };
+						// the neck joint, unless it went off with the head: then just above the chest
+						bodyAt = (neckN && len(nk - c) < 30.f) ? nk : c + up * 14.f;
+						bodyOut = up;
+						Dbg("stump: neck - the body's side of the cut is {:.0f} units from where the stump was seen", len(bodyAt - at));
+					}
+				}
+			}
+			// 1) the neck: the body-side cap's cut face gets the ring, and its runs carry down onto the chest
+			if (neck) {
+				const bool headOff = len(headAt - bodyAt) > 15.f;
+				if (auto* cap = FindCap(root, bodyAt, 22.f, headOff ? &headAt : nullptr)) {
+					Body* cb = cap->GetGeometryRuntimeData().skinInstance ? GetBody(cap) : nullptr;
+					if (cb && Pose(*cb)) {
+						const int n = RingOnCap(*cb, bodyOut);
+						Dbg("stump: neck - blood ring on the cut face of the body's cap '{}' ({} rim triangles)", cap->name.c_str(), n);
+						if (n) return;
+					} else Dbg("stump: neck - the body's cap '{}' cannot carry blood (not skinned)", cap->name.c_str());
+				} else Dbg("stump: neck - no cap on the body's side of the cut");
+			}
+			const bool headAway = neck && len(headAt - bodyAt) > 15.f;
+			if (neck) { at = bodyAt; out = bodyOut; }   // everything below works on the body's side
+			// 2) the cut itself: the ring goes where the dismemberment mod's cap meets the skin
+			if (auto* cap = FindCap(root, at, 24.f, headAway ? &headAt : nullptr)) {
 				const std::vector<V3> rim = CapRim(cap);
 				const V3 capC = P3(cap->worldBound.center);
 				const float capR = cap->worldBound.radius;
