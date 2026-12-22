@@ -63,6 +63,7 @@ namespace RB::Bodies
 			std::uint32_t maxRunBeads = 48;       // beads drawn at once, all bodies
 			std::uint32_t runBeadsPerWound = 4;
 			float         runBeadScale = 0.5f;    // bead size against a flying drop
+			float         cutJoin = 12.f;         // a cut this close to the last one on the same person (within 0.5 s) is the same slash
 			bool          moveStuckArrows = true; // move each stuck arrow so it goes in where it really struck (where its wound is)
 			float         maxArrowMove = 40.f;    // farther than this, something is off: the arrow is left where the game put it
 			bool          woundDepth = true;      // cuts and punctures get depth (their own normal map)
@@ -120,6 +121,7 @@ namespace RB::Bodies
 					else if (k == "uMaxRunBeads") s.maxRunBeads = std::stoul(v);
 					else if (k == "uRunBeadsPerWound") s.runBeadsPerWound = std::stoul(v);
 					else if (k == "fRunBeadScale") s.runBeadScale = std::stof(v);
+					else if (k == "fCutJoinUnits") s.cutJoin = std::stof(v);
 					else if (k == "bMoveStuckArrows") s.moveStuckArrows = std::stoi(v) != 0;
 					else if (k == "fMaxArrowMove") s.maxArrowMove = std::stof(v);
 					else if (k == "bWoundDepth") s.woundDepth = std::stoi(v) != 0;
@@ -2436,6 +2438,19 @@ namespace RB::Bodies
 
 		// A wound at a world point on one skinned piece: cut along cutAxis (H = cut length / 0.54), dir = the
 		// blow's direction. Used by the game's hit decals, Precision's blade contacts and the hit fallback.
+		// one swing, one slash: the last cut on each person (world segment), so the extra hits one swing sends
+		// (Precision's contacts frame by frame, the game's several decals per hit, the hit-event fallback) join it
+		// instead of each painting its own cut beside it (they read as several dark parallel streaks)
+		struct LastCut { float t; V3 a, b; };
+		std::unordered_map<const void*, LastCut> g_lastCut;
+		float SegDist(const V3& p, const V3& a, const V3& b)
+		{
+			const V3 ab = b - a;
+			const float l2 = dot(ab, ab);
+			const float t = l2 > 1e-8f ? std::clamp(dot(p - a, ab) / l2, 0.f, 1.f) : 0.f;
+			return len(a + ab * t - p);
+		}
+
 		bool WoundAt(RE::BSTriShape* tri, const V3& o, const V3& cutAxis, float H, float width, const V3& dir, bool a_cut, float a_maxGap, DecalData* d)
 		{
 			std::scoped_lock l(g_lock);
@@ -2481,6 +2496,27 @@ namespace RB::Bodies
 				const V3 wp = b.mesh.Point(b.wounds[i].tri, b.wounds[i].bary);
 				if (b.clock - b.woundTime[i] < 0.4f && len(wp - b.mesh.Point(bt, bb)) < 6.f)
 					return true;
+			}
+			if (a_cut) {
+				const void* who = Root(tri);
+				if (!who) who = tri;
+				const V3 at = b.mesh.Point(bt, bb);
+				if (g_lastCut.size() > 256) g_lastCut.clear();
+				auto lc = g_lastCut.find(who);
+				if (lc != g_lastCut.end() && g_time - lc->second.t < 0.5f && g_time >= lc->second.t && SegDist(at, lc->second.a, lc->second.b) < s.cutJoin) {
+					// the same swing: the slash already drawn takes this hit too (stretched to reach it along its line)
+					const V3 ab = lc->second.b - lc->second.a;
+					const float l2 = dot(ab, ab);
+					if (l2 > 1e-6f) {
+						const float t = dot(at - lc->second.a, ab) / l2;
+						if (t < 0.f) lc->second.a = lc->second.a + ab * t;
+						else if (t > 1.f) lc->second.b = lc->second.a + ab * t;
+					}
+					Dbg("cut: part of the slash a moment ago ({:.1f} units off its line) - no second cut", SegDist(at, lc->second.a, lc->second.b));
+					return true;
+				}
+				const V3 ax = len(cutAxis) > 1e-4f ? norm(cutAxis) : V3{ 1, 0, 0 };
+				g_lastCut[who] = { g_time, at - ax * (0.27f * H), at + ax * (0.27f * H) };
 			}
 			const float size = 2.4f * std::clamp(width / 16.f, 0.6f, 1.8f);
 			const bool  heavy = width > 26.f || b.rng() < 0.12f;
