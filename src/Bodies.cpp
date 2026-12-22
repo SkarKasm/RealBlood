@@ -63,6 +63,8 @@ namespace RB::Bodies
 			std::uint32_t maxRunBeads = 48;       // beads drawn at once, all bodies
 			std::uint32_t runBeadsPerWound = 4;
 			float         runBeadScale = 0.5f;    // bead size against a flying drop
+			float         stumpBudgetMs = 2.5f;   // most time a frame spends on a dismemberment's blood (the rest waits a frame)
+			std::uint32_t sheetsPerFrame = 1;     // new blood layers laid per frame (each makes three textures)
 			float         cutJoin = 12.f;         // a cut this close to the last one on the same person (within 0.5 s) is the same slash
 			bool          moveStuckArrows = true; // move each stuck arrow so it goes in where it really struck (where its wound is)
 			float         maxArrowMove = 40.f;    // farther than this, something is off: the arrow is left where the game put it
@@ -122,6 +124,8 @@ namespace RB::Bodies
 					else if (k == "uRunBeadsPerWound") s.runBeadsPerWound = std::stoul(v);
 					else if (k == "fRunBeadScale") s.runBeadScale = std::stof(v);
 					else if (k == "fCutJoinUnits") s.cutJoin = std::stof(v);
+					else if (k == "fStumpBudgetMs") s.stumpBudgetMs = std::stof(v);
+					else if (k == "uSheetsPerFrame") s.sheetsPerFrame = std::max<std::uint32_t>(1, std::stoul(v));
 					else if (k == "bMoveStuckArrows") s.moveStuckArrows = std::stoi(v) != 0;
 					else if (k == "fMaxArrowMove") s.maxArrowMove = std::stof(v);
 					else if (k == "bWoundDepth") s.woundDepth = std::stoi(v) != 0;
@@ -1841,7 +1845,11 @@ namespace RB::Bodies
 			auto b = std::make_unique<Body>();
 			b->geom = RE::NiPointer<RE::BSTriShape>(tri);
 			b->rng.s = 0x9E3779B1u ^ std::uint32_t(reinterpret_cast<std::uintptr_t>(tri));
-			if (!Build(*b)) {
+			const auto tb0 = std::chrono::steady_clock::now();
+			const bool built = Build(*b);
+			if (const double bms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb0).count(); bms > 2.0)
+				spdlog::info("perf: reading '{}' took {:.1f} ms ({} vertices)", tri->name.c_str(), bms, b->rest.size());
+			if (!built) {
 				g_getBodyWhy = "its skin data could not be read";
 				if (a_stump) {
 					if (stumpTries.size() > 512) stumpTries.clear();
@@ -4908,6 +4916,22 @@ namespace RB::Bodies
 			return int(ring.size());
 		}
 
+		// a stump's blood, queued piece by piece and done a few milliseconds a frame
+		struct StumpCtx
+		{
+			RE::ActorHandle               actor;
+			V3                            at, out;
+			float                         reach = 14.f;
+			RE::NiPointer<RE::BSTriShape> cap;
+			V3                            capC{};
+			float                         capR = 0.f;
+			bool                          rimRead = false;
+			std::vector<V3>               rim;
+			int                           rimPainted = 0;
+		};
+		struct StumpJob { int kind; RE::NiPointer<RE::BSTriShape> piece; std::shared_ptr<StumpCtx> ctx; };
+		std::vector<StumpJob> g_stumpJobs;
+
 		// stump pieces that could not be read the moment they appeared: tried again every quarter second
 		struct StumpRetry { RE::NiPointer<RE::BSTriShape> piece; RE::ActorHandle actor; float next; int left; };
 		std::vector<StumpRetry> g_stumpRetries;
@@ -4987,49 +5011,40 @@ namespace RB::Bodies
 			}
 			const bool headAway = neck && len(headAt - bodyAt) > 15.f;
 			if (neck) { at = bodyAt; out = bodyOut; }   // everything below works on the body's side
-			// the stump itself: the dismemberment mod's own stump pieces (the neck stump, the cap over the cut) get
-			// their cut face soaked with a ring round it, and runs from there down over the body and clothes
-			{
-				int pieces = 0;
-				RE::BSVisit::TraverseScenegraphGeometries(root, [&](RE::BSGeometry* g) {
-					auto* t = g ? g->AsTriShape() : nullptr;
-					if (!t || !t->GetGeometryRuntimeData().skinInstance) return RE::BSVisit::BSVisitControl::kContinue;
-					std::string nm = t->name.c_str() ? t->name.c_str() : "";
-					for (auto& ch : nm) ch = char(std::tolower(static_cast<unsigned char>(ch)));
-					if (nm.starts_with("realblood")) return RE::BSVisit::BSVisitControl::kContinue;
-					if (!IsGorePiece(t) && nm.find("stump") == std::string::npos) return RE::BSVisit::BSVisitControl::kContinue;
-					// the severed head's own gore ('Head:Human:Male:Gore') is not the body's stump
-					if (nm.find("head") != std::string::npos && nm.find("neck") == std::string::npos) return RE::BSVisit::BSVisitControl::kContinue;
-					for (RE::NiAVObject* o = t; o; o = o->parent)
-						if (o->GetFlags().any(RE::NiAVObject::Flag::kHidden) || o->GetAppCulled()) return RE::BSVisit::BSVisitControl::kContinue;
-					const V3 c = P3(t->worldBound.center);
-					const float d = len(c - at);
-					if (d > t->worldBound.radius + 16.f) return RE::BSVisit::BSVisitControl::kContinue;
-					if (headAway && len(c - headAt) < d) return RE::BSVisit::BSVisitControl::kContinue;   // the severed head's own
-					Body* sb = GetBody(t, true);
-					if (!sb || !Pose(*sb)) {
-						const char* why = sb ? "its bones are not there" : g_getBodyWhy;
-						if (g_stumpRetries.size() < 32) {
-							g_stumpRetries.push_back({ RE::NiPointer<RE::BSTriShape>(t), a->GetHandle(), g_time + 0.25f, 6 });
-							Dbg("stump: stump piece '{}' could not be read yet ({}) - trying again shortly", t->name.c_str(), why);
-						} else Dbg("stump: stump piece '{}' could not be read ({}) - no blood on it", t->name.c_str(), why);
-						return RE::BSVisit::BSVisitControl::kContinue;
-					}
-					const int n = RingOnCap(*sb, out);
-					Dbg("stump: blood ring on the cut face of stump piece '{}' ({} rim triangles, {} triangles in all)", t->name.c_str(), n, sb->mesh.TriCount());
-					if (n) ++pieces;
-					return RE::BSVisit::BSVisitControl::kContinue;
-				});
-				if (!pieces) Dbg("stump: no stump piece of the dismemberment mod took the ring");
-			}
-			// 2) the cut itself: the ring goes where the dismemberment mod's cap meets the skin
+			// The rest is spread over the next frames (a few milliseconds a frame): reading each new piece, laying
+			// its blood layer and painting the ring all at once made every dismemberment stutter.
+			const auto t0 = std::chrono::steady_clock::now();
+			auto ctx = std::make_shared<StumpCtx>();
+			ctx->actor = a->GetHandle();
+			ctx->at = at;
+			ctx->out = out;
+			ctx->reach = out.z > 0.6f ? 18.f : 14.f;   // the neck once the head is gone sits a little below the head joint
+			int queued = 0;
+			// 1) the stump itself: the dismemberment mod's own stump pieces (the neck stump, the cap over the cut)
+			RE::BSVisit::TraverseScenegraphGeometries(root, [&](RE::BSGeometry* g) {
+				auto* t = g ? g->AsTriShape() : nullptr;
+				if (!t || !t->GetGeometryRuntimeData().skinInstance) return RE::BSVisit::BSVisitControl::kContinue;
+				std::string nm = t->name.c_str() ? t->name.c_str() : "";
+				for (auto& ch : nm) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+				if (nm.starts_with("realblood")) return RE::BSVisit::BSVisitControl::kContinue;
+				if (!IsGorePiece(t) && nm.find("stump") == std::string::npos) return RE::BSVisit::BSVisitControl::kContinue;
+				// the severed head's own gore ('Head:Human:Male:Gore') is not the body's stump
+				if (nm.find("head") != std::string::npos && nm.find("neck") == std::string::npos) return RE::BSVisit::BSVisitControl::kContinue;
+				for (RE::NiAVObject* o = t; o; o = o->parent)
+					if (o->GetFlags().any(RE::NiAVObject::Flag::kHidden) || o->GetAppCulled()) return RE::BSVisit::BSVisitControl::kContinue;
+				const V3 c = P3(t->worldBound.center);
+				const float d = len(c - at);
+				if (d > t->worldBound.radius + 16.f) return RE::BSVisit::BSVisitControl::kContinue;
+				if (headAway && len(c - headAt) < d) return RE::BSVisit::BSVisitControl::kContinue;   // the severed head's own
+				g_stumpJobs.push_back({ 0, RE::NiPointer<RE::BSTriShape>(t), ctx });
+				++queued;
+				return RE::BSVisit::BSVisitControl::kContinue;
+			});
+			// 2) the ring where the dismemberment mod's cap meets the skin and clothes
 			if (auto* cap = FindCap(root, at, 24.f, headAway ? &headAt : nullptr)) {
-				std::vector<V3> rim = CapRim(cap);
-				if (rim.empty()) rim = CapRimStatic(cap);
-				Dbg("stump: cap '{}' ({}), {} points on its edge", cap->name.c_str(), cap->GetGeometryRuntimeData().skinInstance ? "skinned" : "not skinned", rim.size());
-				const V3 capC = P3(cap->worldBound.center);
-				const float capR = cap->worldBound.radius;
-				int painted = 0;
+				ctx->cap = RE::NiPointer<RE::BSTriShape>(cap);
+				ctx->capC = P3(cap->worldBound.center);
+				ctx->capR = cap->worldBound.radius;
 				RE::BSVisit::TraverseScenegraphGeometries(root, [&](RE::BSGeometry* g) {
 					auto* t = g ? g->AsTriShape() : nullptr;
 					if (!t || t == cap || !t->GetGeometryRuntimeData().skinInstance || IsGorePiece(t)) return RE::BSVisit::BSVisitControl::kContinue;
@@ -5040,27 +5055,14 @@ namespace RB::Bodies
 						if (o->GetFlags().any(RE::NiAVObject::Flag::kHidden) || o->GetAppCulled()) return RE::BSVisit::BSVisitControl::kContinue;
 					const int feat = FeatureOf(t);
 					if (feat == 6 || feat == 16 || feat < 0) return RE::BSVisit::BSVisitControl::kContinue;
-					if (len(P3(t->worldBound.center) - capC) > t->worldBound.radius + capR + 4.f) return RE::BSVisit::BSVisitControl::kContinue;
-					Body* b = GetBody(t);
-					if (!b || !PoseOnce(*b)) return RE::BSVisit::BSVisitControl::kContinue;
-					int n = 0;
-					if (!rim.empty()) {
-						n = RingAtRim(*b, rim, capC, capR, out, 2.5f);
-						if (!n) n = RingAtRim(*b, rim, capC, capR, out, 4.f);
-					}
-					// (a cap whose edge cannot be read gets no guessed ring: a ball round its middle soaked the
-					// collar and the back of the neck instead of the cut)
-					if (n) Dbg("stump: blood ring where the cap '{}' meets '{}' ({} triangles)", cap->name.c_str(), t->name.c_str(), n);
-					painted += n;
+					if (len(P3(t->worldBound.center) - ctx->capC) > t->worldBound.radius + ctx->capR + 4.f) return RE::BSVisit::BSVisitControl::kContinue;
+					g_stumpJobs.push_back({ 1, RE::NiPointer<RE::BSTriShape>(t), ctx });
+					++queued;
 					return RE::BSVisit::BSVisitControl::kContinue;
 				});
-				if (painted) return;
-				Dbg("stump: nothing touches the cap '{}' ({} rim points) - ringing the stump instead", cap->name.c_str(), rim.size());
 			}
-			struct Hit { Body* b; std::int32_t t; V3 bc; float d2; };
-			std::vector<Hit> hits;
-			// the neck once the head is gone sits a little below the head joint: a wider reach there
-			const float reach = out.z > 0.6f ? 18.f : 14.f;
+			// 3) every visible piece at the stump bleeds down (the skin and the clothes over it), unless the ring
+			// round the cap already went on (decided when these jobs run, after the ring's)
 			RE::BSVisit::TraverseScenegraphGeometries(root, [&](RE::BSGeometry* g) {
 				auto* t = g ? g->AsTriShape() : nullptr;
 				if (!t || !t->GetGeometryRuntimeData().skinInstance || IsGorePiece(t)) return RE::BSVisit::BSVisitControl::kContinue;
@@ -5071,42 +5073,103 @@ namespace RB::Bodies
 					if (o->GetFlags().any(RE::NiAVObject::Flag::kHidden) || o->GetAppCulled()) return RE::BSVisit::BSVisitControl::kContinue;
 				const int feat = FeatureOf(t);
 				if (feat == 6 || feat == 16 || feat < 0) return RE::BSVisit::BSVisitControl::kContinue;
-				if (len(P3(t->worldBound.center) - at) > t->worldBound.radius + reach) return RE::BSVisit::BSVisitControl::kContinue;
-				Body* b = GetBody(t);
-				if (!b || !PoseOnce(*b)) return RE::BSVisit::BSVisitControl::kContinue;
-				Body*        best = nullptr;
-				std::int32_t bt = -1;
-				V3           bbc{};
-				float        bd = (reach - 6.f) * (reach - 6.f);
-				const auto ntri = std::int32_t(b->mesh.idx.size() / 3);
-				for (std::int32_t k = 0; k < ntri; ++k) {
-					const V3& p0 = b->mesh.pos[b->mesh.idx[k * 3]];
-					const V3& p1 = b->mesh.pos[b->mesh.idx[k * 3 + 1]];
-					const V3& p2 = b->mesh.pos[b->mesh.idx[k * 3 + 2]];
-					if (len(p0 - at) > reach) continue;
-					if (len(cross(p1 - p0, p2 - p0)) < 0.02f) continue;   // collapsed with the limb
-					float d2;
-					const V3 bc = ClosestBary(at, p0, p1, p2, d2);
-					if (d2 < bd) { bd = d2; best = b; bt = k; bbc = bc; }
-				}
-				if (best) hits.push_back({ best, bt, bbc, bd });
+				if (len(P3(t->worldBound.center) - at) > t->worldBound.radius + ctx->reach) return RE::BSVisit::BSVisitControl::kContinue;
+				g_stumpJobs.push_back({ 2, RE::NiPointer<RE::BSTriShape>(t), ctx });
+				++queued;
 				return RE::BSVisit::BSVisitControl::kContinue;
 			});
-			if (hits.empty()) { Dbg("stump: no body surface near the stump to bleed down"); return; }
-			// every visible piece at the stump bleeds (the skin and the clothes over it), so the runs show
-			for (auto& h : hits) {
-				Body* best = h.b;
-				const int rim = RingStump(*best, at, out, reach);
-				Dbg("stump: blood ring round the cut on '{}' ({} rim triangles)", best->geom->name.c_str(), rim);
-				for (int k = 0; k < 6; ++k)
-					PaintSplat(*best, h.t, h.bc, out * -60.f + V3{ (best->rng() - 0.5f) * 30.f, (best->rng() - 0.5f) * 30.f, -20.f }, 2.4f);
-				best->wounds.push_back(MakeWound(h.t, h.bc, 2.6f, true, best->rng));
-				best->emits.emplace_back(best->wounds.back().runs.size());
-				best->woundTime.push_back(best->clock);
-				best->wantSheet = true;
-				best->idle = 0.f;
-				Dbg("stump: bleeds down '{}' ({:.1f} units from the stump, {} runs)", best->geom->name.c_str(), std::sqrt(h.d2), best->wounds.back().runs.size());
+			if (g_stumpJobs.size() > 256) g_stumpJobs.erase(g_stumpJobs.begin(), g_stumpJobs.begin() + std::ptrdiff_t(g_stumpJobs.size() - 256));
+			spdlog::info("perf: stump on {} - {} pieces queued in {:.2f} ms", a->GetName(), queued,
+				std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+		}
+
+		// one queued piece of a stump's blood (see SoakStump)
+		void RunStumpJob(StumpJob& j)
+		{
+			auto& c = *j.ctx;
+			auto aref = c.actor.get();
+			auto* a = aref ? aref->As<RE::Actor>() : nullptr;
+			auto* t = j.piece.get();
+			if (!a || !t || !t->parent) return;
+			if (j.kind == 0) {
+				Body* sb = GetBody(t, true);
+				if (!sb || !Pose(*sb)) {
+					const char* why = sb ? "its bones are not there" : g_getBodyWhy;
+					if (g_stumpRetries.size() < 32) {
+						g_stumpRetries.push_back({ j.piece, c.actor, g_time + 0.25f, 6 });
+						Dbg("stump: stump piece '{}' could not be read yet ({}) - trying again shortly", t->name.c_str(), why);
+					} else Dbg("stump: stump piece '{}' could not be read ({}) - no blood on it", t->name.c_str(), why);
+					return;
+				}
+				const int n = RingOnCap(*sb, c.out);
+				Dbg("stump: blood ring on the cut face of stump piece '{}' ({} rim triangles, {} triangles in all)", t->name.c_str(), n, sb->mesh.TriCount());
+				return;
 			}
+			if (j.kind == 1) {
+				if (!c.rimRead) {
+					c.rimRead = true;
+					if (c.cap) {
+						c.rim = CapRim(c.cap.get());
+						if (c.rim.empty()) c.rim = CapRimStatic(c.cap.get());
+						Dbg("stump: cap '{}' ({}), {} points on its edge", c.cap->name.c_str(), c.cap->GetGeometryRuntimeData().skinInstance ? "skinned" : "not skinned", c.rim.size());
+					}
+				}
+				if (c.rim.empty()) return;
+				Body* b = GetBody(t);
+				if (!b || !PoseOnce(*b)) return;
+				int n = RingAtRim(*b, c.rim, c.capC, c.capR, c.out, 2.5f);
+				if (!n) n = RingAtRim(*b, c.rim, c.capC, c.capR, c.out, 4.f);
+				if (n) Dbg("stump: blood ring where the cap '{}' meets '{}' ({} triangles)", c.cap ? c.cap->name.c_str() : "?", t->name.c_str(), n);
+				c.rimPainted += n;
+				return;
+			}
+			// kind 2: bleed down from the nearest surface of this piece (skipped once the ring round the cap went on)
+			if (c.rimPainted) return;
+			Body* b = GetBody(t);
+			if (!b || !PoseOnce(*b)) return;
+			Body*        best = nullptr;
+			std::int32_t bt = -1;
+			V3           bbc{};
+			float        bd = (c.reach - 6.f) * (c.reach - 6.f);
+			const auto ntri = std::int32_t(b->mesh.idx.size() / 3);
+			for (std::int32_t k = 0; k < ntri; ++k) {
+				const V3& p0 = b->mesh.pos[b->mesh.idx[k * 3]];
+				const V3& p1 = b->mesh.pos[b->mesh.idx[k * 3 + 1]];
+				const V3& p2 = b->mesh.pos[b->mesh.idx[k * 3 + 2]];
+				if (len(p0 - c.at) > c.reach) continue;
+				if (len(cross(p1 - p0, p2 - p0)) < 0.02f) continue;   // collapsed with the limb
+				float d2;
+				const V3 bc = ClosestBary(c.at, p0, p1, p2, d2);
+				if (d2 < bd) { bd = d2; best = b; bt = k; bbc = bc; }
+			}
+			if (!best) return;
+			const int rim = RingStump(*best, c.at, c.out, c.reach);
+			Dbg("stump: blood ring round the cut on '{}' ({} rim triangles)", best->geom->name.c_str(), rim);
+			for (int k = 0; k < 6; ++k)
+				PaintSplat(*best, bt, bbc, c.out * -60.f + V3{ (best->rng() - 0.5f) * 30.f, (best->rng() - 0.5f) * 30.f, -20.f }, 2.4f);
+			best->wounds.push_back(MakeWound(bt, bbc, 2.6f, true, best->rng));
+			best->emits.emplace_back(best->wounds.back().runs.size());
+			best->woundTime.push_back(best->clock);
+			best->wantSheet = true;
+			best->idle = 0.f;
+			Dbg("stump: bleeds down '{}' ({:.1f} units from the stump, {} runs)", best->geom->name.c_str(), std::sqrt(bd), best->wounds.back().runs.size());
+		}
+
+		// a few milliseconds of stump work each frame (always at least one piece)
+		void StepStumpJobs()
+		{
+			if (g_stumpJobs.empty()) return;
+			using Clock = std::chrono::steady_clock;
+			const auto t0 = Clock::now();
+			std::size_t done = 0;
+			while (done < g_stumpJobs.size()) {
+				RunStumpJob(g_stumpJobs[done]);
+				++done;
+				if (std::chrono::duration<double, std::milli>(Clock::now() - t0).count() > s.stumpBudgetMs) break;
+			}
+			const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+			g_stumpJobs.erase(g_stumpJobs.begin(), g_stumpJobs.begin() + std::ptrdiff_t(done));
+			if (ms > 1.0) spdlog::info("perf: stump work {:.2f} ms this frame ({} pieces, {} left)", ms, done, g_stumpJobs.size());
 		}
 
 		void OnBoneStump(RE::Actor* a, int bone)
@@ -5544,13 +5607,19 @@ namespace RB::Bodies
 		ProcessPulses();
 		ProcessStumpBleeds();
 		g_prof.Mark("dismember");
+		std::uint32_t sheetsThisFrame = 0;
 		for (auto it = g_bodies.begin(); it != g_bodies.end();) {
 			Body& b = *it->second;
 			b.clock += a_dt;
 			bool live = false;
 			const bool attached = b.geom && b.geom->parent;
-			if (attached && s.redSheet && !b.sheet && !b.sheetFailed && (!b.wounds.empty() || b.wantSheet)) {
+			if (attached && s.redSheet && !b.sheet && !b.sheetFailed && (!b.wounds.empty() || b.wantSheet) && sheetsThisFrame < s.sheetsPerFrame) {
+				// (one new blood layer a frame: a dismemberment wants several at once, and each makes three textures)
+				++sheetsThisFrame;
+				const auto ts0 = std::chrono::steady_clock::now();
 				b.sheetFailed = !CreateSheet(b);
+				const double sms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+				if (sms > 2.0) spdlog::info("perf: blood layer for '{}' took {:.1f} ms", b.geom->name.c_str(), sms);
 				if (b.sheetFailed) Dbg("sheet: none for '{}' - using decals", b.geom->name.c_str());
 			}
 			if (b.sheet && !b.pendingSplats.empty()) {
@@ -5624,6 +5693,7 @@ namespace RB::Bodies
 		StepDrops(a_dt);
 		UpdateCapRings();
 		StepStumpRetries();
+		StepStumpJobs();
 		g_prof.Mark("drops");
 		++g_frame;
 	}
