@@ -5056,6 +5056,19 @@ namespace RB::Bodies
 			if (ms > 2.0) spdlog::info("perf: stump retries {:.2f} ms this frame ({} pieces tried, {} waiting)", ms, tried, g_stumpRetries.size());
 		}
 
+		// two skinned pieces driven by the same skeleton bones
+		bool SameBones(RE::BSTriShape* x, RE::BSTriShape* y)
+		{
+			auto* sx = x ? x->GetGeometryRuntimeData().skinInstance.get() : nullptr;
+			auto* sy = y ? y->GetGeometryRuntimeData().skinInstance.get() : nullptr;
+			if (!sx || !sy || !sx->skinData || !sy->skinData || !sx->bones || !sy->bones) return false;
+			const auto n = sx->skinData->bones;
+			if (n == 0 || n != sy->skinData->bones || sx->rootParent != sy->rootParent) return false;
+			for (std::uint32_t i = 0; i < n; ++i)
+				if (sx->bones[i] != sy->bones[i]) return false;
+			return true;
+		}
+
 		void SoakStump(RE::Actor* a, const V3& a_at, const V3& a_out)
 		{
 			auto* root = a ? a->Get3D(false) : nullptr;
@@ -5128,6 +5141,12 @@ namespace RB::Bodies
 					auto* o = j.piece.get();
 					if (j.kind != kind || !o || o->worldBound.radius - t->worldBound.radius > 1.f || t->worldBound.radius - o->worldBound.radius > 1.f) continue;
 					if (std::string_view(o->name.c_str() ? o->name.c_str() : "") != nm || len(P3(o->worldBound.center) - c) > 1.f) continue;
+					// a real copy hangs off the same bones; the severed head's own copy of a neck piece sits in the
+					// same place at the moment of the cut but rides the head's bones, and must not stand in for
+					// the body's (that left the neck skin clean)
+					if (!SameBones(o, t)) continue;
+					Dbg("stump: '{}' under '{}' is a copy of the one under '{}' - only one gets the blood", std::string(nm),
+						t->parent && t->parent->name.c_str() ? t->parent->name.c_str() : "?", o->parent && o->parent->name.c_str() ? o->parent->name.c_str() : "?");
 					if (!g_bodies.contains(o) && g_bodies.contains(t)) j.piece = RE::NiPointer<RE::BSTriShape>(t);
 					++twins;
 					return;
