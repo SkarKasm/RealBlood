@@ -443,9 +443,20 @@ namespace RB::Bodies
 					}
 				return out;
 			};
+			// a dismemberment mod's stump pieces (the neck stump, the limb caps) are small, and part of them is
+			// meant to collapse into the joint (weighted to a bone shrunk to nothing): judge them on the edges
+			// that did not collapse, and take small ones too
+			bool stumpPiece = false;
+			{
+				std::string nm = g->name.c_str() ? g->name.c_str() : "";
+				for (auto& ch : nm) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+				stumpPiece = nm.find("gore") != std::string::npos || nm.find("decapitat") != std::string::npos ||
+				             nm.find("stump") != std::string::npos || nm.find(":bone") != std::string::npos;
+			}
+			const std::size_t minIdx = stumpPiece ? 9 : 300;
 			std::vector<Cand> cands;
 			for (int ts = 0; ts < 2; ++ts) {
-				if (triSets[ts].size() < 300) continue;
+				if (triSets[ts].size() < minIdx) continue;
 				cands.push_back({ ts ? "mapped tris, VB global bones" : "raw tris, VB global bones", triSets[ts], vbBones(false), wVB });
 				if (sp->numPartitions > 1)
 					cands.push_back({ ts ? "mapped tris, VB local bones" : "raw tris, VB local bones", triSets[ts], vbBones(true), wVB });
@@ -471,7 +482,7 @@ namespace RB::Bodies
 				}
 				if (ok)
 					for (int ts = 0; ts < 2; ++ts)
-						if (triSets[ts].size() >= 300)
+						if (triSets[ts].size() >= minIdx)
 							cands.push_back({ ts ? "mapped tris, partition weights" : "raw tris, partition weights", triSets[ts], pb, pw });
 			}
 			double      best = 1e30;
@@ -482,15 +493,22 @@ namespace RB::Bodies
 				b.w = cands[ci].w;
 				if (!Pose(b)) continue;
 				double err = 0, tot = 0;
+				std::size_t edgesAll = 0, edgesKept = 0;
 				const auto nt = b.mesh.idx.size() / 3;
 				const auto step = std::max<std::size_t>(1, nt / 600);
 				for (std::size_t t = 0; t < nt; t += step)
 					for (int e = 0; e < 3; ++e) {
 						const auto a = b.mesh.idx[t * 3 + e], c = b.mesh.idx[t * 3 + (e + 1) % 3];
 						const double l0 = len(b.rest[a] - b.rest[c]), l1 = len(b.mesh.pos[a] - b.mesh.pos[c]);
-						if (std::isfinite(l0) && std::isfinite(l1)) { err += std::fabs(l1 - l0); tot += l0; }
+						if (!std::isfinite(l0) || !std::isfinite(l1)) continue;
+						++edgesAll;
+						if (stumpPiece && l1 < l0 * 0.15) continue;   // collapsed on purpose
+						++edgesKept;
+						err += std::fabs(l1 - l0); tot += l0;
 					}
-				const double rel = tot > 0 ? err / tot : 1e30;
+				double rel = tot > 0 ? err / tot : 1e30;
+				if (stumpPiece && edgesKept * 5 < edgesAll) rel = 1e30;   // nearly all collapsed: no way to tell
+				if (stumpPiece && rel < 1e29) rel *= 0.5;               // (and the rest bends a lot near the cut)
 				if (false) Dbg("body '{}': reading '{}' -> edge error {:.1f}%", g->name.c_str(), cands[ci].name, rel * 100.0);
 				if (rel < best) { best = rel; bi = ci; }
 			}
@@ -4912,11 +4930,8 @@ namespace RB::Bodies
 			if (neck) {
 				const bool headOff = len(headAt - bodyAt) > 15.f;
 				if (auto* cap = FindCap(root, bodyAt, 22.f, headOff ? &headAt : nullptr)) {
-					Body* cb = cap->GetGeometryRuntimeData().skinInstance ? GetBody(cap) : nullptr;
-					if (cb && Pose(*cb)) {
-						const int n = RingOnCap(*cb, bodyOut);
-						Dbg("stump: neck - blood ring on the cut face of the body's cap '{}' ({} rim triangles)", cap->name.c_str(), n);
-						// (and on round the cap's edge on the skin and clothes, below)
+					if (cap->GetGeometryRuntimeData().skinInstance) {
+						// (a skinned cap is painted with the other stump pieces, below)
 					} else {
 						// a plain cap: the ring round its cut face is made of 3D blood that rides the cap
 						CapRing cr;
@@ -4935,6 +4950,32 @@ namespace RB::Bodies
 			}
 			const bool headAway = neck && len(headAt - bodyAt) > 15.f;
 			if (neck) { at = bodyAt; out = bodyOut; }   // everything below works on the body's side
+			// the stump itself: the dismemberment mod's own stump pieces (the neck stump, the cap over the cut) get
+			// their cut face soaked with a ring round it, and runs from there down over the body and clothes
+			{
+				int pieces = 0;
+				RE::BSVisit::TraverseScenegraphGeometries(root, [&](RE::BSGeometry* g) {
+					auto* t = g ? g->AsTriShape() : nullptr;
+					if (!t || !t->GetGeometryRuntimeData().skinInstance) return RE::BSVisit::BSVisitControl::kContinue;
+					std::string nm = t->name.c_str() ? t->name.c_str() : "";
+					for (auto& ch : nm) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+					if (nm.starts_with("realblood")) return RE::BSVisit::BSVisitControl::kContinue;
+					if (!IsGorePiece(t) && nm.find("stump") == std::string::npos) return RE::BSVisit::BSVisitControl::kContinue;
+					for (RE::NiAVObject* o = t; o; o = o->parent)
+						if (o->GetFlags().any(RE::NiAVObject::Flag::kHidden) || o->GetAppCulled()) return RE::BSVisit::BSVisitControl::kContinue;
+					const V3 c = P3(t->worldBound.center);
+					const float d = len(c - at);
+					if (d > t->worldBound.radius + 16.f) return RE::BSVisit::BSVisitControl::kContinue;
+					if (headAway && len(c - headAt) < d) return RE::BSVisit::BSVisitControl::kContinue;   // the severed head's own
+					Body* sb = GetBody(t);
+					if (!sb || !Pose(*sb)) { Dbg("stump: stump piece '{}' could not be read - no blood on it", t->name.c_str()); return RE::BSVisit::BSVisitControl::kContinue; }
+					const int n = RingOnCap(*sb, out);
+					Dbg("stump: blood ring on the cut face of stump piece '{}' ({} rim triangles, {} triangles in all)", t->name.c_str(), n, sb->mesh.TriCount());
+					if (n) ++pieces;
+					return RE::BSVisit::BSVisitControl::kContinue;
+				});
+				if (!pieces) Dbg("stump: no stump piece of the dismemberment mod took the ring");
+			}
 			// 2) the cut itself: the ring goes where the dismemberment mod's cap meets the skin
 			if (auto* cap = FindCap(root, at, 24.f, headAway ? &headAt : nullptr)) {
 				std::vector<V3> rim = CapRim(cap);
