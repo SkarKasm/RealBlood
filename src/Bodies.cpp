@@ -81,6 +81,10 @@ namespace RB::Bodies
 			float         stainScale = 1.0f;      // size of the world stains
 			float         stainBrightness = 0.45f; // the stain, pool and wall run textures are multiplied by this (1 = as painted)
 			std::uint32_t stainsPerFrame = 4;     // world marks made per frame (the rest wait their turn)
+			float         spurtRange = 0.5f;      // how fast the drops of a spurt leave (1 = as before: up to two metres and more)
+			float         streamArrow = 0.25f;    // chance that an arrow opens an artery: a pulsing stream (more at the neck)
+			float         streamBlade = 0.15f;    // the same for a cut by a blade
+			float         streamPower = 1.0f;     // how far that stream reaches
 			float         stumpPoolSize = 1.0f;   // size of the pool that spreads under each stump (0 = none)
 			bool          replaceWorldBlood = true; // the game's / Sanguine Symphony's floor and wall blood is drawn with our textures
 			bool          monsterBlood = true;    // insects bleed green, Dwarven machines black oil
@@ -147,6 +151,10 @@ namespace RB::Bodies
 					else if (k == "bDismemberSpurts") s.dismemberSpurts = std::stoi(v) != 0;
 					else if (k == "fStainScale") s.stainScale = std::stof(v);
 					else if (k == "fStainBrightness") s.stainBrightness = std::clamp(std::stof(v), 0.f, 2.f);
+					else if (k == "fSpurtRange") s.spurtRange = std::clamp(std::stof(v), 0.1f, 2.f);
+					else if (k == "fArteryChanceArrow") s.streamArrow = std::clamp(std::stof(v), 0.f, 1.f);
+					else if (k == "fArteryChanceBlade") s.streamBlade = std::clamp(std::stof(v), 0.f, 1.f);
+					else if (k == "fArteryPower") s.streamPower = std::clamp(std::stof(v), 0.2f, 3.f);
 					else if (k == "fStumpPoolSize") s.stumpPoolSize = std::clamp(std::stof(v), 0.f, 3.f);
 					else if (k == "uStainsPerFrame") s.stainsPerFrame = std::max<std::uint32_t>(1, std::stoul(v));
 					else if (k == "bReplaceWorldBlood") s.replaceWorldBlood = std::stoi(v) != 0;
@@ -2303,6 +2311,7 @@ namespace RB::Bodies
 			bool        tinted = false;
 			int         kind = kRed;
 			float       wait = 0.f;   // time it stood still because the frame's budget was spent: made up when it moves
+			bool        mute = false;   // only seen: leaves no mark where it lands (most drops of a stream)
 		};
 		// the drop model's effect shader draws unlit (full bright whatever the light): give it a dark blood colour.
 		// Absolute values, never scaled from what is there: the material can be shared by every drop.
@@ -2505,7 +2514,7 @@ namespace RB::Bodies
 				const bool back = roll < 0.55f;
 				V3 d = n * (0.6f + rng() * 0.6f) + (back ? t * -0.5f : t * 0.6f) +
 				       V3{ rng() - 0.5f, rng() - 0.5f, rng() * 0.6f - 0.1f } * 0.8f;
-				const float speed = (back ? 90.f : 140.f) + rng() * 220.f;
+				const float speed = ((back ? 90.f : 140.f) + rng() * 220.f) * s.spurtRange;
 				g_drops.push_back({ at + n * 1.2f, norm(d) * speed, 0.25f + rng() * 0.45f, 0.f, skip });
 				g_drops.back().kind = kind;
 			}
@@ -2547,7 +2556,7 @@ namespace RB::Bodies
 			m.entry[2][0] = x.z; m.entry[2][1] = y.z; m.entry[2][2] = z.z;
 			RE::BSTempEffectParticle::Spawn(cell, life, model.c_str(), m, RE::NiPoint3{ at.x, at.y, at.z }, scale, 7, nullptr);
 		}
-		void SpawnSpurt(const V3& at, const V3& dir, float scale) { SpawnModel(g_spurtModel, at, dir, scale, 2.0f, false); }
+		void SpawnSpurt(const V3& at, const V3& dir, float scale) { SpawnModel(g_spurtModel, at, dir, scale * std::sqrt(s.spurtRange), 2.0f, false); }
 
 		// one gush from a wound point: the visible spray plus the drops that paint where they land
 		void Gush(Body& b, std::int32_t tri, const V3& bc, const V3& attack, int drops, float scale)
@@ -2682,7 +2691,7 @@ namespace RB::Bodies
 					bool hit = false;
 					for (auto& root : roots) {
 						if (hit) break;
-						if (d.age < 0.05f) break;
+						if (d.age < 0.05f || d.mute) break;
 						for (auto& pc : PiecesOf(root.get())) {
 							auto* t = pc.t.get();
 							if (t == d.skip && d.age < 0.12f) continue;
@@ -2715,7 +2724,7 @@ namespace RB::Bodies
 						if (WorldHit(a, e, wh)) {
 							// people are handled above (their meshes, not their capsules)
 							if (wh.ref && wh.ref->As<RE::Actor>()) { d.p = e; continue; }
-							if (s.worldStains) WorldStain(wh, d.v, d.r, d.kind);
+							if (s.worldStains && !d.mute) WorldStain(wh, d.v, d.r, d.kind);
 							d.age = -1.f;
 							break;
 						}
@@ -2905,6 +2914,35 @@ namespace RB::Bodies
 			if (!limb) { b.torso = w; ++b.torsoWounds; }
 		}
 
+		// ---- an opened artery: a thin stream that leaves the wound in a short arc, rising and sinking with the
+		// heartbeat, and dies down as the pressure goes. Whether a wound gets one is decided a moment after it was
+		// made, when it is known whether an arrow or a blade did it.
+		struct StreamAsk { std::uint32_t actor; RE::BSTriShape* geom; std::int32_t tri; V3 bc; bool cut; float t; };
+		std::vector<StreamAsk>                   g_streamAsks;
+		std::unordered_map<std::uint32_t, float> g_arrowHitAt;    // by victim
+		std::unordered_map<std::uint32_t, float> g_streamAskedAt; // one roll per blow
+		struct Stream
+		{
+			RE::ActorHandle actor;
+			RE::BSTriShape* geom;
+			std::int32_t    tri;
+			V3              bc;
+			float           t0, life, power, beat, phase, last, carry = 0.f;
+			int             n = 0;
+			bool            dead = false;
+		};
+		std::vector<Stream> g_streams;
+		void AskStream(RE::BSTriShape* tri, std::int32_t t, const V3& bc, bool cut)
+		{
+			auto* ref = tri->GetUserData();
+			if (!ref || !ref->As<RE::Actor>() || !s.drops || g_streamAsks.size() >= 32) return;
+			if (g_streamAskedAt.size() > 512) g_streamAskedAt.clear();
+			auto [it, fresh] = g_streamAskedAt.try_emplace(ref->GetFormID(), g_time);
+			if (!fresh && g_time - it->second < 0.4f) return;
+			it->second = g_time;
+			g_streamAsks.push_back({ ref->GetFormID(), tri, t, bc, cut, g_time });
+		}
+
 		// per actor: when it last got a wound (any source), so the fallbacks don't double up
 		std::unordered_map<std::uint32_t, double> g_actorWoundTime;
 		struct LastWound { RE::BSTriShape* geom; std::int32_t tri; V3 bc; double t; std::uint64_t serial = 0; };
@@ -3071,6 +3109,7 @@ namespace RB::Bodies
 				(void)wn;
 				Gush(b, bt, bb, dir, heavy ? 14 + int(b.rng() * 10) : 6 + int(b.rng() * 8), heavy ? 1.1f : 0.8f);
 				AddPulses(tri, bt, bb, dir, heavy);
+				AskStream(tri, bt, bb, a_cut);
 			}
 			if (auto* root = Root(tri))
 				if (auto* ref = root->GetUserData()) {
@@ -5815,6 +5854,76 @@ namespace RB::Bodies
 			return true;
 		}
 
+		void ProcessStreams()
+		{
+			std::erase_if(g_streamAsks, [](const StreamAsk& q) {
+				if (g_time - q.t < 0.15f) return false;
+				auto* a = RE::TESForm::LookupByID<RE::Actor>(q.actor);
+				auto  ah = g_arrowHitAt.find(q.actor);
+				const bool arrow = ah != g_arrowHitAt.end() && std::fabs(ah->second - q.t) < 0.3f;
+				if (!a || (!arrow && !q.cut) || g_streams.size() >= 4 || !g_bodies.contains(q.geom) || !BleedsOut(a)) return true;
+				for (auto& st : g_streams) if (st.actor == a->GetHandle()) return true;   // one at a time
+				float chance = arrow ? s.streamArrow : s.streamBlade;
+				auto  bw = g_bodyWounds.find(q.actor);
+				const char* at = bw != g_bodyWounds.end() ? bw->second.last.node.c_str() : "";
+				const bool neck = HasText(at, "neck");
+				if (neck) chance *= 3.f;
+				else if (HasText(at, "thigh") || HasText(at, "upperarm")) chance *= 1.4f;
+				else if (HasText(at, "hand") || HasText(at, "foot") || HasText(at, "finger") || HasText(at, "toe")) chance *= 0.3f;
+				const float roll = g_stumpRng();
+				Dbg("artery: {} hit by {} at '{}' - chance {:.0f}%, {}", a->GetName(), arrow ? "an arrow" : "a blade", at, std::min(chance, 1.f) * 100.f,
+					roll < chance ? "opened" : "no");
+				if (roll >= chance) return true;
+				Stream st{ a->GetHandle(), q.geom, q.tri, q.bc, g_time, (neck ? 6.f : 4.f) + g_stumpRng() * 2.5f,
+					(neck ? 145.f : 115.f) * (0.85f + g_stumpRng() * 0.3f) * s.streamPower, 1.5f + g_stumpRng() * 0.5f, g_stumpRng(), g_time };
+				g_streams.push_back(st);
+				return true;
+			});
+			for (auto& st : g_streams) {
+				const float dt = std::min(g_time - st.last, 0.05f);
+				st.last = g_time;
+				auto a = st.actor.get();
+				auto it = g_bodies.find(st.geom);
+				if (!a || it == g_bodies.end() || !Pose(*it->second)) { st.life = 0.f; continue; }
+				Body& b = *it->second;
+				b.idle = 0.f;
+				float age = g_time - st.t0;
+				// the heart stops: what is left drains in a couple of beats
+				if (!st.dead && a->IsDead()) { st.dead = true; st.life = std::min(st.life, age + 2.5f); }
+				if (age >= st.life || dt <= 0.f) continue;
+				const auto j0 = b.mesh.idx[st.tri * 3], j1 = b.mesh.idx[st.tri * 3 + 1], j2 = b.mesh.idx[st.tri * 3 + 2];
+				V3 fn = cross(b.mesh.pos[j1] - b.mesh.pos[j0], b.mesh.pos[j2] - b.mesh.pos[j0]);
+				if (len(fn) < 0.02f) { st.life = 0.f; continue; }   // that part has been cut off
+				V3 wn = norm(fn);
+				if (dot(wn, b.mesh.nrm[j0] + b.mesh.nrm[j1] + b.mesh.nrm[j2]) < 0.f) wn = wn * -1.f;
+				const V3 at = b.mesh.Point(st.tri, st.bc) + wn * 0.8f;
+				// a beat: a quick push, then a slow fall to a trickle
+				const float ph = age * st.beat + st.phase, fr = ph - std::floor(ph);
+				const float beat = fr < 0.18f ? fr / 0.18f : std::pow(1.f - (fr - 0.18f) / 0.82f, 1.4f);
+				const float left = std::pow(1.f - age / st.life, 0.6f);
+				const float speed = st.power * left * (0.4f + 0.6f * beat);
+				const float sway = std::sin(age * 2.3f + st.phase * 6.28f) * 0.08f;
+				const V3 side = norm(cross(wn, std::fabs(wn.z) < 0.9f ? V3{ 0, 0, 1 } : V3{ 1, 0, 0 }));
+				const V3 dir = norm(wn + V3{ 0, 0, 0.35f } + side * sway);
+				st.carry += dt * 60.f;
+				while (st.carry >= 1.f && g_drops.size() < 200) {
+					st.carry -= 1.f;
+					const float back = st.carry / 60.f;   // when in this frame it left: evenly spaced whatever the frame rate
+					const bool  stray = g_stumpRng() < 0.1f;
+					const float j = stray ? 0.28f : 0.035f;
+					const V3 v = norm(dir + V3{ g_stumpRng() - 0.5f, g_stumpRng() - 0.5f, g_stumpRng() - 0.5f } * (2.f * j)) *
+					             (speed * (stray ? 0.6f + g_stumpRng() * 0.6f : 0.97f + g_stumpRng() * 0.06f));
+					Drop d{ at + v * back + V3{ 0, 0, -343.3f * back * back }, v + V3{ 0, 0, -686.6f * back },
+						(stray ? 0.22f : 0.3f) + 0.14f * left * beat, 0.f, st.geom };
+					d.kind = b.kind;
+					d.mute = ++st.n % 6 != 0;
+					g_drops.push_back(std::move(d));
+				}
+				st.carry = std::min(st.carry, 1.f);
+			}
+			std::erase_if(g_streams, [](const Stream& st) { return g_time - st.t0 >= st.life; });
+		}
+
 		void AddBodyPool(RE::Actor* a, const WoundSpot& w, float R)
 		{
 			if (g_stumpPools.size() >= 32) return;
@@ -6152,6 +6261,10 @@ namespace RB::Bodies
 				std::scoped_lock l(g_lock);
 				g_lastHitAt[e->target->GetFormID()] = g_time;
 				if (g_lastHitAt.size() > 512) g_lastHitAt.clear();
+				if (ranged && (w || ammo)) {
+					if (g_arrowHitAt.size() > 512) g_arrowHitAt.clear();
+					g_arrowHitAt[e->target->GetFormID()] = g_time;
+				}
 				if (ranged) {
 					if (w == nullptr && !ammo) return RE::BSEventNotifyControl::kContinue;   // spells
 					LateHit lh{ e->target->GetHandle(), e->cause ? e->cause->GetHandle() : RE::ObjectRefHandle{}, g_time + 0.05f, false, false };
@@ -6422,6 +6535,7 @@ namespace RB::Bodies
 		WatchDismember();
 		ProcessPulses();
 		ProcessStumpBleeds();
+		ProcessStreams();
 		WatchDead();
 		ProcessStumpPools();
 		g_prof.Mark("dismember");
