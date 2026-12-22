@@ -1,0 +1,203 @@
+// Real Blood - SKSE plugin
+// Part 1: keeps chosen body decals (bruises, split skin) on SKIN only.
+// Skyrim creates one BSTempEffectGeometryDecal per body piece a decal touches and records the
+// piece in attachedGeometry. When the decal's texture set is one of ours and that piece is not
+// drawn with a skin shader (Skin Tint / Face Gen), we skip attaching it and let it expire.
+#include <RE/Skyrim.h>
+#include <SKSE/SKSE.h>
+#include "Bodies.h"
+#include "WoundShader.h"
+#include <spdlog/sinks/basic_file_sink.h>
+
+#include <atomic>
+#include <mutex>
+#include <unordered_set>
+
+using namespace std::literals;
+
+namespace RB
+{
+    // Real Blood.esp texture sets that must only land on skin (local form IDs)
+    constexpr std::uint32_t kSkinOnlyTXST[] = { 0x800, 0x802, 0x804, 0x806, 0x809 };  // bruises, split skin, blood runs
+    constexpr std::uint32_t kRunTXST = 0x809;
+    constexpr std::uint32_t kPoolTXST = 0x80A;
+    constexpr std::uint32_t kCutTXST = 0x80B;
+    constexpr auto          kPlugin = "Real Blood.esp"sv;
+
+    std::unordered_set<const RE::BGSTextureSet*>            g_skinOnly;
+    std::unordered_set<const RE::BSTempEffectGeometryDecal*> g_dropped;
+    std::mutex                                              g_lock;
+    std::atomic<std::uint32_t>                              g_kept{ 0 }, g_skipped{ 0 }, g_logged{ 0 }, g_logAll{ 0 }, g_logInit{ 0 };
+
+    int Feature(RE::BSGeometry* a_geo)
+    {
+        if (!a_geo) return -2;
+        auto& rd = a_geo->GetGeometryRuntimeData();
+        auto* prop = rd.properties[RE::BSGeometry::States::kEffect].get();
+        auto* lsp = netimmerse_cast<RE::BSLightingShaderProperty*>(prop);
+        if (!lsp || !lsp->material) return -1;
+        return static_cast<int>(lsp->material->GetFeature());
+    }
+
+    bool IsSkin(int a_feature)
+    {
+        using F = RE::BSShaderMaterial::Feature;
+        return a_feature == static_cast<int>(F::kFaceGen) || a_feature == static_cast<int>(F::kFaceGenRGBTint);
+    }
+
+    bool Bodies::IsSkinGeometry(RE::BSGeometry* a_geo) { return IsSkin(Feature(a_geo)); }
+    int Bodies::FeatureOf(RE::BSGeometry* a_geo) { return Feature(a_geo); }
+
+    struct Attach
+    {
+        static void thunk(RE::BSTempEffectGeometryDecal* a_this)
+        {
+            if (a_this && g_logAll.fetch_add(1) < 60) {
+                auto* g = a_this->attachedGeometry.get();
+                SKSE::log::info("decal attach: texSet {:08X} texSet2 {:08X} on '{}' feature {} width {:.1f}",
+                    a_this->texSet ? a_this->texSet->GetFormID() : 0u, a_this->texSet2 ? a_this->texSet2->GetFormID() : 0u,
+                    g ? g->name.c_str() : "<none>", Feature(g), a_this->width);
+            }
+            if (a_this && g_skinOnly.contains(a_this->texSet)) {
+                auto* geo = a_this->attachedGeometry.get();
+                const int f = Feature(geo);
+                const bool skin = IsSkin(f);
+                if (g_logged.fetch_add(1) < 60) {
+                    SKSE::log::info("bruise decal on '{}' (shader feature {}): {}",
+                        geo ? geo->name.c_str() : "<none>", f, skin ? "kept (skin)" : "skipped (not skin)");
+                }
+                if (geo && !skin) {
+                    {
+                        std::scoped_lock l(g_lock);
+                        g_dropped.insert(a_this);
+                    }
+                    g_skipped.fetch_add(1);
+                    return;  // never attached: nothing is drawn
+                }
+                g_kept.fetch_add(1);
+            }
+            func(a_this);
+        }
+        static inline REL::Relocation<decltype(thunk)> func;
+    };
+
+    struct Init
+    {
+        static void thunk(RE::BSTempEffectGeometryDecal* a_this)
+        {
+            if (a_this && g_logInit.fetch_add(1) < 20) {
+                auto* g = a_this->attachedGeometry.get();
+                SKSE::log::info("decal init: texSet {:08X} on '{}'", a_this->texSet ? a_this->texSet->GetFormID() : 0u, g ? g->name.c_str() : "<none>");
+            }
+            func(a_this);
+        }
+        static inline REL::Relocation<decltype(thunk)> func;
+    };
+
+    struct Update
+    {
+        static bool thunk(RE::BSTempEffectGeometryDecal* a_this, float a_delta)
+        {
+            {
+                std::scoped_lock l(g_lock);
+                if (g_dropped.contains(a_this)) return false;  // finished: the manager removes it
+            }
+            return func(a_this, a_delta);
+        }
+        static inline REL::Relocation<decltype(thunk)> func;
+    };
+
+    struct Dtor
+    {
+        static RE::BSTempEffectGeometryDecal* thunk(RE::BSTempEffectGeometryDecal* a_this, std::uint32_t a_flags)
+        {
+            {
+                std::scoped_lock l(g_lock);
+                g_dropped.erase(a_this);
+            }
+            return func(a_this, a_flags);
+        }
+        static inline REL::Relocation<decltype(thunk)> func;
+    };
+
+    struct PlayerUpdate
+    {
+        static void thunk(RE::PlayerCharacter* a_this, float a_delta)
+        {
+            func(a_this, a_delta);
+            try {
+                Bodies::Update(a_delta);
+            } catch (...) {}
+        }
+        static inline REL::Relocation<decltype(thunk)> func;
+    };
+
+    void InstallHooks()
+    {
+        REL::Relocation<std::uintptr_t> vtbl{ RE::VTABLE_BSTempEffectGeometryDecal[0] };
+        Dtor::func = vtbl.write_vfunc(0x00, Dtor::thunk);
+        Init::func = vtbl.write_vfunc(0x25, Init::thunk);
+        Attach::func = vtbl.write_vfunc(0x26, Attach::thunk);
+        Update::func = vtbl.write_vfunc(0x28, Update::thunk);
+        SKSE::log::info("hooked BSTempEffectGeometryDecal (dtor, Initialize, Attach, Update)");
+        PlayerUpdate::func = REL::Relocation<std::uintptr_t>{ RE::VTABLE_PlayerCharacter[0] }.write_vfunc(0xAD, PlayerUpdate::thunk);
+        Bodies::Install(&g_skinOnly);
+    }
+
+    void OnDataLoaded()
+    {
+        auto* dh = RE::TESDataHandler::GetSingleton();
+        if (!dh) return;
+        if (auto* pool = dh->LookupForm<RE::BGSTextureSet>(kPoolTXST, kPlugin)) Bodies::SetPoolTextureSet(pool);
+        else SKSE::log::warn("pool texture set not found");
+        if (auto* cut = dh->LookupForm<RE::BGSTextureSet>(kCutTXST, kPlugin)) Bodies::SetCutTextureSet(cut);
+        else SKSE::log::warn("cut texture set not found");
+        for (int i = 0; i < 3; ++i) {
+            if (auto* sp = dh->LookupForm<RE::BGSTextureSet>(0x80E + i, kPlugin)) Bodies::SetSplatTextureSet(i, sp);
+            else SKSE::log::warn("stain texture set {:03X} not found", 0x80E + i);
+        }
+        for (auto id : kSkinOnlyTXST) {
+            if (auto* ts = dh->LookupForm<RE::BGSTextureSet>(id, kPlugin)) {
+                g_skinOnly.insert(ts);
+                if (id == kRunTXST) Bodies::SetRunTextureSet(ts);
+                else Bodies::AddBruiseTextureSet(ts);
+                SKSE::log::info("skin-only texture set {:08X} ({})", ts->GetFormID(), ts->GetFormEditorID());
+            } else {
+                SKSE::log::warn("texture set {:03X} not found in {} - is the plugin enabled?", id, kPlugin);
+            }
+        }
+    }
+
+    void SetupLog()
+    {
+        auto dir = SKSE::log::log_directory();
+        if (!dir) return;
+        auto path = *dir / "RealBlood.log";
+        auto log = std::make_shared<spdlog::logger>("RealBlood",
+            std::make_shared<spdlog::sinks::basic_file_sink_mt>(path.string(), true));
+        log->set_level(spdlog::level::info);
+        log->flush_on(spdlog::level::info);
+        spdlog::set_default_logger(std::move(log));
+        spdlog::set_pattern("[%H:%M:%S.%e] %v");
+    }
+}
+
+SKSEPluginInfo(
+    .Version = REL::Version{ 0, 9, 27, 0 },
+    .Name = "RealBlood"sv,
+    .Author = "MrSkarKasm"sv,
+    .StructCompatibility = SKSE::StructCompatibility::Independent,
+    .RuntimeCompatibility = SKSE::VersionIndependence::AddressLibrary)
+
+SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
+{
+    SKSE::Init(a_skse);
+    RB::SetupLog();
+    RB::WoundShader::InstallEarly();
+    SKSE::log::info("Real Blood 0.9.27 loading");
+    RB::InstallHooks();
+    SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
+        if (a_msg->type == SKSE::MessagingInterface::kDataLoaded) { RB::OnDataLoaded(); RB::Bodies::InstallHitSources(); }
+    });
+    return true;
+}

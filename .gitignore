@@ -1,0 +1,10 @@
+# Build output
+/build/
+/build.log
+/build.done
+/build.request
+
+# Kept local: not for the public repo
+/re/
+/save_backup/
+/Blood_System_Handoff.zip

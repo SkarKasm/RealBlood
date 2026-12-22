@@ -1,0 +1,1656 @@
+From 13251324df3c23c4c3da4f26b0d3a1bad6bc4834 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 18:42:44 +0000
+Subject: [PATCH 2/6] Blood runs on bodies and walls, after TTWVR by KUPOkinz
+ (vr_bloodRuns)
+
+Each wound starts 3 to 24 runs that walk the skin mesh downhill (triangle +
+barycentric trails, welded seams, dripping off overhangs), drawn as ribbons
+in the flesh draw. Blood landing on walls collects and runs down them.
+Design and numbers from KUPOkinz's TTWVR Dynamic Blood System, used with his permission.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01LfeCy6TqwJNEgoZPDUvhBq
+---
+ Makefile                |   8 +-
+ code/cgame/cg_gore.cpp  | 264 +++++++++++++++++++-
+ code/cgame/cg_gore.h    |  14 ++
+ code/cgame/cg_vrblood.c | 323 ++++++++++++++++++++++++
+ code/cgame/cg_vrgore.c  |  92 ++++++-
+ code/gore/bloodruns.cpp | 541 ++++++++++++++++++++++++++++++++++++++++
+ code/gore/bloodruns.h   | 134 ++++++++++
+ docs/BLOOD-RUNS.md      |  43 ++++
+ 8 files changed, 1410 insertions(+), 9 deletions(-)
+ create mode 100644 code/gore/bloodruns.cpp
+ create mode 100644 code/gore/bloodruns.h
+ create mode 100644 docs/BLOOD-RUNS.md
+
+diff --git a/Makefile b/Makefile
+index 1e25b9c..014a6c2 100644
+--- a/Makefile
++++ b/Makefile
+@@ -2697,7 +2697,7 @@ Q3CGOBJ_ = \
+   $(B)/$(BASEGAME)/cgame/q_math.o \
+   $(B)/$(BASEGAME)/cgame/q_shared.o
+ 
+-Q3CGOBJ = $(Q3CGOBJ_) $(B)/$(BASEGAME)/cgame/cg_syscalls.o $(B)/$(BASEGAME)/cgame/hr_physics.o $(B)/$(BASEGAME)/cgame/hr_humanoid.o   $(B)/$(BASEGAME)/cgame/cg_gore.o $(B)/$(BASEGAME)/cgame/gorecore.o
++Q3CGOBJ = $(Q3CGOBJ_) $(B)/$(BASEGAME)/cgame/cg_syscalls.o $(B)/$(BASEGAME)/cgame/hr_physics.o $(B)/$(BASEGAME)/cgame/hr_humanoid.o   $(B)/$(BASEGAME)/cgame/cg_gore.o $(B)/$(BASEGAME)/cgame/gorecore.o $(B)/$(BASEGAME)/cgame/bloodruns.o
+ Q3CGVMOBJ = $(Q3CGOBJ_:%.o=%.asm)
+ # the voxel gore (cg_gore.cpp) is C++ too, Jolt or not
+ CGAME_LINK_CXX=-static-libstdc++ -static-libgcc
+@@ -3095,7 +3095,11 @@ $(echo_cmd) "GORE_CXX $<"
+ $(Q)$(CXX) -std=c++17 -DCGAMEDLL -DCGAME $(SHLIBCFLAGS) -O2 -fvisibility=hidden -Wall -o $@ -c $<
+ endef
+ 
+-$(B)/$(BASEGAME)/cgame/cg_gore.o: $(CGDIR)/cg_gore.cpp $(CGDIR)/cg_gore.h $(CMDIR)/vr_gore.h $(MOUNT_DIR)/gore/gorecore.h
++$(B)/$(BASEGAME)/cgame/cg_gore.o: $(CGDIR)/cg_gore.cpp $(CGDIR)/cg_gore.h $(CMDIR)/vr_gore.h $(MOUNT_DIR)/gore/gorecore.h $(MOUNT_DIR)/gore/bloodruns.h
++	$(DO_GORE_CXX)
++
++# blood running down bodies, after TTWVR by KUPOkinz
++$(B)/$(BASEGAME)/cgame/bloodruns.o: $(MOUNT_DIR)/gore/bloodruns.cpp $(MOUNT_DIR)/gore/bloodruns.h $(MOUNT_DIR)/gore/gorecore.h
+ 	$(DO_GORE_CXX)
+ 
+ $(B)/$(BASEGAME)/cgame/gorecore.o: $(MOUNT_DIR)/gore/gorecore.cpp $(MOUNT_DIR)/gore/gorecore.h
+diff --git a/code/cgame/cg_gore.cpp b/code/cgame/cg_gore.cpp
+index 533feee..d7618e0 100644
+--- a/code/cgame/cg_gore.cpp
++++ b/code/cgame/cg_gore.cpp
+@@ -29,6 +29,7 @@ the Free Software Foundation, either version 3 of the License, or
+ 
+ #include "cg_gore.h"
+ #include "../gore/gorecore.h"
++#include "../gore/bloodruns.h"
+ 
+ #include <vector>
+ #include <algorithm>
+@@ -167,6 +168,27 @@ struct Model {
+ 	std::vector<Surf> surfs;
+ 	gore::VoxelBody vb;
+ 	std::vector<uint8_t> island;    // filled voxels not joined to the body from the start (a flap, a pouch)
++	// the blood runs' view of the skin (bloodruns.h): all the surfaces as one mesh, built the
++	// first time it bleeds. triBase / vertBase: where each surface's own start in it
++	std::unique_ptr<blood::Topology> topo;
++	std::vector<int> triBase, vertBase;
++};
++
++// a body's blood runs (TTWVR's, bloodruns.cpp): the runs, the skin as posed for them, and the
++// ribbons they're drawn as (added to the flesh: lit as the body is, vr_goreflesh)
++struct BodyRuns {
++	blood::Bleeder bleeder;
++	std::vector<V3> posed;
++	std::vector<float> posedFor;            // the pose posed was worked out for
++	std::vector<uint8_t> alive;             // the triangles still there (not shot away)
++	int aliveFor = -1;                      // Body::rebuilds alive was worked out for
++	int lastTime = -1;
++	float acc = 0;
++	std::vector<float> rxyz, rnrm;          // the ribbons, model space
++	std::vector<unsigned char> rrgba;
++	std::vector<int> ridx;
++	bool built = false;
++	explicit BodyRuns( uint32_t seed ) : bleeder( seed ) {}
+ };
+ 
+ int rebuildsLeft = 1;               // wounds worked out again this frame (Gore_NewFrame)
+@@ -216,6 +238,12 @@ struct Body {
+ 	bool drawValid = false;
+ 	std::vector<float> drawPose;
+ 	float drawLight[9] = {};
++	int rebuilds = 0;               // times Rebuild has worked out its skin
++	std::unique_ptr<BodyRuns> runs;
++	int fleshVerts = 0, fleshIndexes = 0;   // the flesh alone (the draw adds the runs to it)
++	std::vector<float> cxyz, cnrm;          // flesh and runs together
++	std::vector<unsigned char> crgba;
++	std::vector<int> cidx;
+ };
+ 
+ std::unique_ptr<Model> models[MAX_MODELS + 1];
+@@ -763,6 +791,7 @@ void Rebuild( Body &b ) {
+ 	BuildSkin( b, *m );
+ 	b.flesh = b.vb.remesh( true );
+ 	b.dirty = false;
++	b.rebuilds++;
+ }
+ 
+ 
+@@ -1940,6 +1969,235 @@ int Gore_AnchorPose( int body, const float *pose, const goreAnchor_t *an, const
+ 	return 1;
+ }
+ 
++
++// =========================================================================== blood runs
++// Blood running down the body from its wounds, after TTWVR by KUPOkinz (code/gore/bloodruns.cpp,
++// the Dynamic Blood System hand-off). The runs walk this model's own skin as it is posed now, and
++// are drawn as thin ribbons lying on it, added to the body's flesh draw (vr_goreflesh), so they're
++// lit as the body is and cut where the skin is shot away.
++
++static blood::Settings runSettings;
++
++static const blood::Topology *RunTopology( Model &m ) {
++	if ( m.topo ) {
++		return m.topo.get();
++	}
++	std::vector<V3> pos, nrm;
++	std::vector<int> tri;
++	m.triBase.clear();
++	m.vertBase.clear();
++	for ( const Surf &sf : m.surfs ) {
++		int base = (int)pos.size();
++		m.triBase.push_back( (int)tri.size() / 3 );
++		m.vertBase.push_back( base );
++		pos.insert( pos.end(), sf.xyz.begin(), sf.xyz.end() );
++		nrm.insert( nrm.end(), sf.nrm.begin(), sf.nrm.end() );
++		for ( int i : sf.tri ) {
++			tri.push_back( base + i );
++		}
++	}
++	m.topo.reset( new blood::Topology );
++	m.topo->Build( pos, nrm, tri, 0.0005f );        // (welded: within half a millimetre)
++	return m.topo.get();
++}
++
++// the skin as posed (model units), every surface's vertexes one after another
++static void RunPose( const Model &m, const float *pose, std::vector<V3> &out ) {
++	std::vector<Xf> bones( m.numBones );
++	std::vector<char> have( m.numBones, 0 );
++	out.clear();
++	for ( const Surf &sf : m.surfs ) {
++		const bool weighted = (int)sf.wFirst.size() == sf.numVerts + 1;
++		for ( int v = 0; v < (int)sf.xyz.size(); v++ ) {
++			if ( !weighted || !pose || sf.wFirst[v + 1] <= sf.wFirst[v] ) {
++				out.push_back( sf.xyz[v] * ( 1.0f / METRES ) );        // (a rigid head)
++				continue;
++			}
++			V3 p{ 0, 0, 0 };
++			for ( int w = sf.wFirst[v]; w < sf.wFirst[v + 1]; w++ ) {
++				const Surf::Wt &wt = sf.wts[w];
++				int bn = wt.bone >= 0 && wt.bone < m.numBones ? wt.bone : 0;
++				if ( !have[bn] ) {
++					bones[bn] = PoseBone( pose, bn );
++					have[bn] = 1;
++				}
++				p = p + Point( bones[bn], wt.off ) * wt.w;
++			}
++			out.push_back( p );
++		}
++	}
++}
++
++// which triangles are still there: not shot away (those cut round a hole count as there)
++static const std::vector<uint8_t> *RunAlive( Body &b, const Model &m, BodyRuns &r ) {
++	if ( b.keep.size() != m.surfs.size() || m.triBase.size() != m.surfs.size() ) {
++		return nullptr;     // (not worked out yet: all of it)
++	}
++	if ( r.aliveFor != b.rebuilds ) {
++		r.aliveFor = b.rebuilds;
++		r.alive.assign( m.topo->NumTris(), 0 );
++		for ( size_t s = 0; s < m.surfs.size(); s++ ) {
++			const int base = m.triBase[s], nt = m.surfs[s].numTris;
++			if ( (int)b.keep[s].size() == nt ) {
++				std::fill( r.alive.begin() + base, r.alive.begin() + base + nt, 1 );
++				continue;
++			}
++			for ( int t : b.keep[s] ) {
++				if ( t >= 0 && t < nt ) {
++					r.alive[base + t] = 1;
++				}
++			}
++			for ( size_t i = 0; i + VRG_SUB_FLOATS <= b.sub[s].size(); i += VRG_SUB_FLOATS ) {
++				int t = (int)b.sub[s][i];
++				if ( t >= 0 && t < nt ) {
++					r.alive[base + t] = 1;
++				}
++			}
++		}
++	}
++	return &r.alive;
++}
++
++// the draw's flesh, and the runs' ribbons after it
++static const vrGoreDraw_t *RunsIntoDraw( Body &b ) {
++	vrGoreDraw_t &dr = b.draw;
++	BodyRuns *r = b.runs.get();
++	const int rv = r && r->built ? (int)r->rxyz.size() / 3 : 0;
++	if ( !rv || r->ridx.empty() ) {
++		dr.numFleshVerts = b.fleshVerts;
++		dr.numFleshIndexes = b.fleshIndexes;
++		dr.fleshXyz = b.fxyz.data();
++		dr.fleshNormal = b.fnrm.data();
++		dr.fleshRGBA = b.frgba.data();
++		dr.fleshIndexes = b.fidx.data();
++		return &dr;
++	}
++	const int fv = b.fleshVerts, fi = b.fleshIndexes;
++	b.cxyz.assign( b.fxyz.begin(), b.fxyz.begin() + fv * 3 );
++	b.cnrm.assign( b.fnrm.begin(), b.fnrm.begin() + fv * 3 );
++	b.crgba.assign( b.frgba.begin(), b.frgba.begin() + fv * 4 );
++	b.cidx.assign( b.fidx.begin(), b.fidx.begin() + fi );
++	b.cxyz.insert( b.cxyz.end(), r->rxyz.begin(), r->rxyz.end() );
++	b.cnrm.insert( b.cnrm.end(), r->rnrm.begin(), r->rnrm.end() );
++	b.crgba.insert( b.crgba.end(), r->rrgba.begin(), r->rrgba.end() );
++	for ( int i : r->ridx ) {
++		b.cidx.push_back( i + fv );
++	}
++	dr.numFleshVerts = fv + rv;
++	dr.numFleshIndexes = (int)b.cidx.size();
++	dr.fleshXyz = b.cxyz.data();
++	dr.fleshNormal = b.cnrm.data();
++	dr.fleshRGBA = b.crgba.data();
++	dr.fleshIndexes = b.cidx.data();
++	return &dr;
++}
++
++void Gore_RunsSettings( float unit, int maxLive, float countScale ) {
++	runSettings.unit = unit > 0.01f ? unit : 40.0f / 70.0f;
++	runSettings.maxLive = maxLive < 1 ? 1 : ( maxLive > 64 ? 64 : maxLive );
++	runSettings.maxKept = runSettings.maxLive * 3 > 64 ? 64 : runSettings.maxLive * 3;
++	runSettings.scale = countScale < 0.05f ? 0.05f : ( countScale > 2 ? 2 : countScale );
++}
++
++int Gore_Bleed( int body, const float *pose, const float restPoint[3], const float restHint[3], float size, int kind, unsigned seed ) {
++	Body *b = GetBody( body );
++	Model *m = b ? GetModel( b->model ) : nullptr;
++	goreAnchor_t an;
++	float at[3], n[3];
++	if ( !m || b->piece || !pose ) {
++		return 0;
++	}
++	float off = Gore_RestSurface( body, restPoint, restHint, 0.0f, at, n, &an );
++	if ( off < 0 || off > 4.0f || an.surf < 0 ) {
++		return 0;       // nowhere near the skin
++	}
++	const blood::Topology *t = RunTopology( *m );
++	if ( !b->runs ) {
++		b->runs.reset( new BodyRuns( seed * 2654435761u + (unsigned)body ) );
++	}
++	BodyRuns &r = *b->runs;
++	RunPose( *m, pose, r.posed );
++	r.posedFor.assign( pose, pose + m->numBones * 12 );
++	const int tri = m->triBase[an.surf] + an.tri / 3;
++	return r.bleeder.AddWound( *t, r.posed, RunAlive( *b, *m, r ), tri, an.bary, size, kind, runSettings );
++}
++
++int Gore_RunsFrame( int body, const float *pose, const float down[3], int timeMs, float *drips, int maxDrips ) {
++	Body *b = GetBody( body );
++	Model *m = b ? GetModel( b->model ) : nullptr;
++	if ( !m || !b->runs || !m->topo || !pose ) {
++		return 0;
++	}
++	BodyRuns &r = *b->runs;
++	const blood::Topology &t = *m->topo;
++	const size_t np = (size_t)m->numBones * 12;
++	int steps = 0;
++
++	// a fixed 60 Hz, at most a quarter second caught up a frame (so a VR frame rate's swings
++	// don't change how the blood behaves)
++	if ( r.lastTime < 0 || timeMs < r.lastTime ) {
++		r.lastTime = timeMs;
++	}
++	{
++		int el = timeMs - r.lastTime;
++		r.lastTime = timeMs;
++		r.acc += ( el > 250 ? 250 : el ) * 0.001f;
++		while ( r.acc >= 1.0f / 60 ) {
++			r.acc -= 1.0f / 60;
++			steps++;
++		}
++	}
++	const bool live = r.bleeder.Live();
++	const bool moved = r.posedFor.size() != np || memcmp( r.posedFor.data(), pose, sizeof( float ) * np );
++	if ( !( steps && live ) && !moved && r.built ) {
++		return 0;       // nothing new: last frame's ribbons
++	}
++	if ( moved ) {
++		RunPose( *m, pose, r.posed );
++		r.posedFor.assign( pose, pose + np );
++	}
++	const std::vector<uint8_t> *alive = RunAlive( *b, *m, r );
++	std::vector<blood::Drip> fell;
++	if ( live ) {
++		V3 dn = gore::norm( ToV3( down ) );
++		for ( int i = 0; i < steps; i++ ) {
++			r.bleeder.Step( t, r.posed, alive, dn, 1.0f / 60, runSettings, &fell );
++		}
++	}
++	r.rxyz.clear();
++	r.rnrm.clear();
++	r.rrgba.clear();
++	r.ridx.clear();
++	r.bleeder.Build( t, r.posed, alive, runSettings, 0.06f, r.rxyz, r.rnrm, r.rrgba, r.ridx, 6000 );
++	r.built = true;
++	int n = 0;
++	for ( const blood::Drip &d : fell ) {
++		if ( n >= maxDrips || !drips ) {
++			break;
++		}
++		float *o = drips + n * 6;
++		o[0] = d.pos.x; o[1] = d.pos.y; o[2] = d.pos.z;
++		o[3] = d.vel.x; o[4] = d.vel.y; o[5] = d.vel.z;
++		n++;
++	}
++	return n;
++}
++
++int Gore_RunsCount( int body, int *live ) {
++	Body *b = GetBody( body );
++	int all = 0, on = 0;
++	if ( b && b->runs ) {
++		for ( const blood::Run &r : b->runs->bleeder.Runs() ) {
++			all++;
++			on += !r.done;
++		}
++	}
++	if ( live ) {
++		*live = on;
++	}
++	return all;
++}
++
+ const vrGoreDraw_t *Gore_Draw( int body, const float *pose, const float ambient[3],
+ 							   const float directed[3], const float lightDir[3] ) {
+ 	Body *b = GetBody( body );
+@@ -1966,7 +2224,7 @@ const vrGoreDraw_t *Gore_Draw( int body, const float *pose, const float ambient[
+ 		memcpy( light + 6, lightDir, sizeof( float ) * 3 );
+ 		if ( b->drawValid && b->drawPose.size() == np && !memcmp( b->drawPose.data(), pose, sizeof( float ) * np ) &&
+ 			 !memcmp( b->drawLight, light, sizeof( light ) ) ) {
+-			return &b->draw;
++			return RunsIntoDraw( *b );
+ 		}
+ 		b->drawPose.assign( pose, pose + np );
+ 		memcpy( b->drawLight, light, sizeof( light ) );
+@@ -2041,7 +2299,9 @@ const vrGoreDraw_t *Gore_Draw( int body, const float *pose, const float ambient[
+ 		dr.fleshRGBA = b->frgba.data();
+ 		dr.fleshIndexes = b->fidx.data();
+ 	}
+-	return &dr;
++	b->fleshVerts = dr.numFleshVerts;
++	b->fleshIndexes = dr.numFleshIndexes;
++	return RunsIntoDraw( *b );
+ }
+ 
+ }   // extern "C"
+diff --git a/code/cgame/cg_gore.h b/code/cgame/cg_gore.h
+index 8b29acb..58e6823 100644
+--- a/code/cgame/cg_gore.h
++++ b/code/cgame/cg_gore.h
+@@ -104,6 +104,20 @@ float       Gore_RestSurface( int body, const float in[3], const float hint[3],
+ int         Gore_AnchorPose( int body, const float *pose, const goreAnchor_t *anchor, const float restDir[3],
+ 							 float at[3], float normal[3], float dir[3] );
+ 
++// blood running down the body from its wounds, after TTWVR by KUPOkinz (gore/bloodruns.cpp).
++// unit: game units to one of TTWVR's (40 / 70); maxLive: runs bleeding on a body at once;
++// countScale: how many runs a wound starts (1 as TTWVR)
++void        Gore_RunsSettings( float unit, int maxLive, float countScale );
++// a wound at a point of the rest pose (hint: the way out of the skin there): size in TTWVR's
++// measure (2.4 a bullet), kind 0 a bullet, 1 a heavy hit, 2 a stab. The runs it started.
++int         Gore_Bleed( int body, const float *pose, const float restPoint[3], const float restHint[3],
++						float size, int kind, unsigned seed );
++// once a frame, before Gore_Draw: the runs move on (down: the world's down in the model's space)
++// and are made ready to draw with the flesh. Drops that fell off the body: 6 floats each (where,
++// how fast, model space), how many.
++int         Gore_RunsFrame( int body, const float *pose, const float down[3], int timeMs, float *drips, int maxDrips );
++int         Gore_RunsCount( int body, int *live );
++
+ // the body's holes and flesh to draw it in pose; light: ambient and directed colour (0..255)
+ // and the direction it comes from, in the model's space. Valid until the next call for it.
+ const vrGoreDraw_t *Gore_Draw( int body, const float *pose, const float ambient[3],
+diff --git a/code/cgame/cg_vrblood.c b/code/cgame/cg_vrblood.c
+index 05429ef..db0573a 100644
+--- a/code/cgame/cg_vrblood.c
++++ b/code/cgame/cg_vrblood.c
+@@ -769,6 +769,326 @@ static void VRB_Quad( qhandle_t shader, const vec3_t a, const vec3_t b, float w,
+ 	trap_R_AddPolyToScene( shader, 4, verts );
+ }
+ 
++
++/*
++=================
++Wall runs (vr_bloodRuns)
++
++Blood that lands on a wall collects, and once enough has gathered in one place it runs down
++the wall, the way TTWVR's does (KUPOkinz's Dynamic Blood System, its world runs): it wanders a
++little as it goes, fast while there's a lot of it and slowing as the wall soaks it up, with the
++odd fat bead in it, and stops, or drips off an overhang, or pools where the wall turns into a
++floor, or falls off an edge. All of TTWVR's numbers, its lengths and speeds scaled from its 70
++units a metre to RealRTCW's 40 (VRW_UNIT). Drawn as a ribbon of RTCW-VR's own pool blood
++(vr_bloodpool, its middle across the width: soft, uneven edges) laid on the wall.
++=================
++*/
++#define VRW_UNIT        ( 40.0f / 70.0f )
++#define VRW_CELLS       64
++#define VRW_RUNS        64          // kept (drawn)
++#define VRW_LIVE        32          // running at once
++#define VRW_PTS         48
++#define VRW_CELL        1.2f        // units: where blood collects (TTWVR's 1.2, not scaled: drops land more sparsely here)
++#define VRW_START       0.08f       // how much a cell takes to start running
++#define VRW_PER_DROP    0.12f       // a landed drop's blood (its size squared) in TTWVR's measure
++
++typedef struct {
++	vec3_t  pos, n;
++	float   vol;
++	int     time;
++} vrwCell_t;
++
++typedef struct {
++	vec3_t  p, n;
++	float   w;                  // painted width, units
++} vrwPt_t;
++
++typedef struct {
++	int     born;               // 0: free
++	qboolean live;
++	vec3_t  pos, n;
++	float   vol, age, phase, mspeed, thick, bend, f16, f17, f18, absorb;
++	float   dist, paint, bead;  // TTWVR units run; to the next point painted; a bead's length left
++	int     numPts;
++	vrwPt_t pts[VRW_PTS];
++} vrwRun_t;
++
++static vrwCell_t vrwCells[VRW_CELLS];
++static vrwRun_t vrwRuns[VRW_RUNS];
++static int vrwNextRun;
++static float vrwAcc;
++static qhandle_t vrwShader;
++static vmCvar_t vr_bloodRunsCvar;
++static qboolean vrwRegistered;
++
++static qboolean VRW_On( void ) {
++	if ( !vrwRegistered ) {
++		trap_Cvar_Register( &vr_bloodRunsCvar, "vr_bloodRuns", "1", CVAR_ARCHIVE );
++		vrwRegistered = qtrue;
++		vrwShader = trap_R_RegisterShader( "vr_bloodpool" );
++	}
++	trap_Cvar_Update( &vr_bloodRunsCvar );
++	return vr_bloodRunsCvar.integer && vrwShader;
++}
++
++static float VRW_Gauss( void ) {
++	return ( random() + random() + random() + random() - 2.0f ) * 1.732f;
++}
++
++// a run's width (mm) for how much blood it carries
++static float VRW_Width( float vol ) {
++	float w = sqrt( vol > 0 ? vol : 0 ) * 14.0f + 3.5f;
++	return w < 3.5f ? 3.5f : ( w > 10.0f ? 10.0f : w );
++}
++
++static void VRW_Start( const vec3_t pos, const vec3_t n, float vol ) {
++	vrwRun_t *r = NULL;
++	int i, live = 0;
++
++	for ( i = 0; i < VRW_RUNS; i++ ) {
++		live += vrwRuns[i].born && vrwRuns[i].live;
++	}
++	if ( live >= VRW_LIVE ) {
++		return;
++	}
++	// a free one, else the oldest that has stopped
++	for ( i = 0; i < VRW_RUNS && !r; i++ ) {
++		if ( !vrwRuns[i].born ) {
++			r = &vrwRuns[i];
++		}
++	}
++	for ( i = 0; i < VRW_RUNS && !r; i++ ) {
++		vrwRun_t *k = &vrwRuns[( vrwNextRun + i ) % VRW_RUNS];
++		if ( !k->live ) {
++			r = k;
++			vrwNextRun = ( vrwNextRun + i + 1 ) % VRW_RUNS;
++		}
++	}
++	if ( !r ) {
++		return;
++	}
++	memset( r, 0, sizeof( *r ) );
++	r->born = cg.time ? cg.time : 1;
++	r->live = qtrue;
++	VectorCopy( pos, r->pos );
++	VectorCopy( n, r->n );
++	r->vol = vol;
++	r->phase = random() * 6.28f;
++	r->mspeed = 0.6f + random() * 1.6f;
++	r->thick = exp( VRW_Gauss() * 0.42f );
++	r->thick = r->thick < 0.5f ? 0.5f : ( r->thick > 2.2f ? 2.2f : r->thick );
++	r->bend = VRW_Gauss() * 0.06f;
++	r->f16 = 0.25f + random() * 0.45f;
++	r->f17 = 0.9f + random() * 0.9f;
++	r->f18 = random() * 6.28f;
++	r->absorb = random() < 0.3f ? 3.0f + random() * 3.0f : 0.55f + random() * 1.15f;     // 30 % soak in fast
++}
++
++// a drop landed on the world: on a wall, its blood collects (1.2 x 1.2 cells that forget after 30 s)
++static void VRW_Land( const vec3_t pos, const vec3_t n, float amount ) {
++	vrwCell_t *c = NULL, *oldest = &vrwCells[0];
++	int i;
++
++	if ( fabs( n[2] ) >= 0.6f || !VRW_On() ) {
++		return;
++	}
++	for ( i = 0; i < VRW_CELLS; i++ ) {
++		vrwCell_t *k = &vrwCells[i];
++		if ( k->time && cg.time - k->time > 30000 ) {
++			k->time = 0;
++		}
++		if ( k->time && fabs( k->pos[0] - pos[0] ) < VRW_CELL && fabs( k->pos[1] - pos[1] ) < VRW_CELL &&
++			 fabs( k->pos[2] - pos[2] ) < VRW_CELL && DotProduct( k->n, n ) > 0.7f ) {
++			c = k;
++			break;
++		}
++		if ( !k->time || k->time < oldest->time ) {
++			oldest = k;
++		}
++	}
++	if ( !c ) {
++		c = oldest;
++		memset( c, 0, sizeof( *c ) );
++		VectorCopy( pos, c->pos );
++		VectorCopy( n, c->n );
++	}
++	c->vol += amount * VRW_PER_DROP;
++	c->time = cg.time ? cg.time : 1;
++	if ( c->vol >= VRW_START ) {
++		VRW_Start( c->pos, c->n, c->vol );
++		c->vol = 0;
++	}
++}
++
++static void VRW_Paint( vrwRun_t *r ) {
++	float w, painted;
++	vrwPt_t *p;
++
++	if ( r->numPts >= VRW_PTS ) {
++		return;
++	}
++	w = sqrt( r->vol > 0 ? r->vol : 0 ) * 12.0f + 2.5f;
++	painted = ( w > 3 ? w : 3 ) * ( 1 + 0.22f * sin( r->dist * r->f16 + r->phase ) + 0.12f * sin( r->dist * r->f17 + r->f18 ) ) *
++			  ( 1 + 0.9f * exp( -r->dist / 1.2f ) ) * r->thick * ( r->bead > 0 ? 1.6f : 1.0f );
++	painted = painted > 10 ? 10 : painted;
++	p = &r->pts[r->numPts++];
++	VectorCopy( r->pos, p->p );
++	VectorCopy( r->n, p->n );
++	p->w = painted * 0.06999f * VRW_UNIT;      // mm to units
++}
++
++static void VRW_Stop( vrwRun_t *r, qboolean drip ) {
++	r->live = qfalse;
++	VRW_Paint( r );
++	if ( drip ) {
++		vec3_t v = { 0, 0, 0 };
++		CG_VRB_Drip( r->pos, v, -1 );
++	}
++}
++
++// one fixed 60 Hz step of a run
++static void VRW_Step( vrwRun_t *r, float dt ) {
++	vec3_t d, side, next, a, b;
++	float dl, theta, speed, step, k;
++	trace_t tr;
++
++	r->age += dt;
++	VectorSet( d, 0, 0, -1 );
++	VectorMA( d, -DotProduct( d, r->n ), r->n, d );
++	if ( r->n[2] > 0.6f ) {
++		// it has reached a floor: a little pool
++		CG_ImpactMark( vrwShader, r->pos, r->n, random() * 360, 1, 1, 1, 1, qfalse, 1.5f + sqrt( r->vol ) * 12.0f, qfalse,
++					   cg_bloodTime.integer > 0 ? cg_bloodTime.integer * 1000 : 60000 );
++		VRW_Stop( r, qfalse );
++		return;
++	}
++	dl = VectorNormalize( d );
++	if ( dl < 0.3f || r->age > 20 || r->vol <= 0.008f ) {
++		VRW_Stop( r, r->n[2] < -0.3f && r->vol > 0.003f );
++		return;
++	}
++	// it wanders
++	r->phase += 2 * r->mspeed * dt;
++	theta = sin( r->phase ) * 0.07f + r->bend + VRW_Gauss() * 0.03f;
++	CrossProduct( r->n, d, side );
++	VectorScale( d, cos( theta ), d );
++	VectorMA( d, sin( theta ), side, d );
++	speed = r->vol * 30 + 1;
++	speed = ( speed < 1 ? 1 : ( speed > 9 ? 9 : speed ) ) * 0.7f;      // TTWVR units a second
++	step = speed * dt;
++	VectorMA( r->pos, step * VRW_UNIT, d, next );
++	// the wall under where it goes next
++	VectorMA( next, 0.6f * VRW_UNIT, r->n, a );
++	VectorMA( next, -0.8f * VRW_UNIT, r->n, b );
++	trap_CM_BoxTrace( &tr, a, b, NULL, NULL, 0, MASK_SOLID );
++	if ( tr.startsolid || tr.fraction >= 1.0f ) {
++		// off an edge: it falls
++		vec3_t v;
++		VectorScale( d, speed * VRW_UNIT * 0.5f, v );
++		r->live = qfalse;
++		VRW_Paint( r );
++		CG_VRB_Drip( next, v, -1 );
++		return;
++	}
++	if ( DotProduct( tr.plane.normal, r->n ) < 0.3f ) {
++		VRW_Stop( r, qfalse );      // a sharp crease
++		return;
++	}
++	VectorCopy( tr.endpos, r->pos );
++	VectorCopy( tr.plane.normal, r->n );
++	r->vol -= VRW_Width( r->vol ) * 0.0012f * step * r->absorb;
++	r->dist += step;
++	// now and then a bead, a short fat lump
++	if ( r->bead > 0 ) {
++		r->bead -= step;
++	} else if ( random() < dt * 0.36f ) {
++		r->bead = 0.3f + random() * 0.4f;
++	}
++	r->paint -= step;
++	if ( r->paint <= 0 ) {
++		VRW_Paint( r );
++		k = VRW_Width( r->vol ) * 0.001f * 69.99f * 0.9f;       // TTWVR units between paints
++		r->paint = k < 0.9f ? 0.9f : k;     // (no closer than this: VRW_PTS points last the run)
++	}
++}
++
++static void VRW_Update( float sec ) {
++	int i;
++
++	if ( !VRW_On() ) {
++		return;
++	}
++	vrwAcc += sec > 0.25f ? 0.25f : sec;
++	while ( vrwAcc >= 1.0f / 60 ) {
++		vrwAcc -= 1.0f / 60;
++		for ( i = 0; i < VRW_RUNS; i++ ) {
++			vrwRun_t *r = &vrwRuns[i];
++			if ( r->born && r->live ) {
++				if ( !r->numPts ) {
++					VRW_Paint( r );
++				}
++				VRW_Step( r, 1.0f / 60 );
++			}
++		}
++	}
++}
++
++static void VRW_Draw( void ) {
++	int i, j, k, life = cg_bloodTime.integer > 0 ? cg_bloodTime.integer * 1000 : 60000;
++
++	if ( !VRW_On() ) {
++		return;
++	}
++	for ( i = 0; i < VRW_RUNS; i++ ) {
++		vrwRun_t *r = &vrwRuns[i];
++		int n;
++		if ( !r->born ) {
++			continue;
++		}
++		if ( cg.time - r->born > life + 20000 || cg.time < r->born ) {
++			r->born = 0;
++			continue;
++		}
++		n = r->numPts + ( r->live ? 1 : 0 );
++		for ( j = 1; j < n; j++ ) {
++			const vrwPt_t *p0 = &r->pts[j - 1];
++			vrwPt_t live;
++			const vrwPt_t *p1;
++			polyVert_t verts[4];
++			vec3_t along, side, c0, c1;
++			if ( j == r->numPts ) {
++				VectorCopy( r->pos, live.p );
++				VectorCopy( r->n, live.n );
++				live.w = p0->w * 0.8f;
++				p1 = &live;
++			} else {
++				p1 = &r->pts[j];
++			}
++			VectorSubtract( p1->p, p0->p, along );
++			if ( VectorNormalize( along ) < 0.01f || Distance( p0->p, p1->p ) > 6.0f ) {
++				continue;
++			}
++			CrossProduct( p0->n, along, side );
++			if ( VectorNormalize( side ) < 0.1f ) {
++				continue;
++			}
++			VectorMA( p0->p, 0.05f, p0->n, c0 );
++			VectorMA( p1->p, 0.05f, p1->n, c1 );
++			for ( k = 0; k < 4; k++ ) {
++				const float *c = k < 2 ? c0 : c1;
++				float hw = 0.5f * ( k < 2 ? p0->w : p1->w ) * ( j == n - 1 && k >= 2 ? 0.4f : 1.0f );
++				float s = ( k == 0 || k == 3 ) ? -1.0f : 1.0f;
++				VectorMA( c, s * hw, side, verts[k].xyz );
++				// (the pool's picture across its middle: solid in the centre, uneven soft edges)
++				verts[k].st[0] = 0.5f + 0.42f * s;
++				verts[k].st[1] = 0.5f + 0.04f * sin( j * 1.7f + i );
++				verts[k].modulate[0] = verts[k].modulate[1] = verts[k].modulate[2] = verts[k].modulate[3] = 255;
++			}
++			trap_R_AddPolyToScene( vrwShader, 4, verts );
++		}
++	}
++}
++
+ /*
+ =================
+ CG_VRB_AddDrops
+@@ -835,6 +1155,7 @@ void CG_VRB_AddDrops( void ) {
+ 				if ( tr.fraction < 1.0f || tr.startsolid ) {
+ 					if ( d->mark && !tr.startsolid ) {
+ 						VRB_Mark( d, &tr );
++						VRW_Land( tr.endpos, tr.plane.normal, d->amount );
+ 					}
+ 					d->life = 0;
+ 					continue;
+@@ -843,7 +1164,9 @@ void CG_VRB_AddDrops( void ) {
+ 			}
+ 			VectorCopy( d->pos, vrbLive[vrbNumLive++] );
+ 		}
++		VRW_Update( sec );
+ 	}
++	VRW_Draw();
+ 
+ 	// drawn
+ 	for ( i = 0; i < VRB_MAX; i++ ) {
+diff --git a/code/cgame/cg_vrgore.c b/code/cgame/cg_vrgore.c
+index ee9afbe..d9fa60c 100644
+--- a/code/cgame/cg_vrgore.c
++++ b/code/cgame/cg_vrgore.c
+@@ -162,7 +162,83 @@ static int vrgPieceNext;
+ static qhandle_t vrgFleshShader, vrgInsideShader;
+ static qhandle_t vrgBloodShader[VRG_BLOOD_SETS];     // Soldier of Fortune 2's splash, the soak, the run
+ static qhandle_t vrgAtlasShader;                    // all of them in one (0: not to be had)
+-static vmCvar_t vr_goreCell, vr_goreDebug, vr_bloodAtlas;
++static vmCvar_t vr_goreCell, vr_goreDebug, vr_bloodAtlas, vr_bloodRuns;
++static void VRG_ToWorld( const vec3_t origin, vec3_t axis[3], const vec3_t local, vec3_t out );
++
++/*
++=================
++VRG_Runs
++
++vr_bloodRuns 1 (the default): blood runs down a wounded body the way TTWVR's does (KUPOkinz's
++Dynamic Blood System, code/gore/bloodruns.cpp): each wound starts 3 to 24 thin runs that walk
++the skin itself down the way gravity pulls now, fanning out a little and wandering, fat at the
++wound and thin at the tip, soaking in darker as they age, and dripping off where they end up
++hanging under him. They take the place of the single Overgrowth trail (the soak round the hole
++stays). 0: the old trail.
++=================
++*/
++static qboolean VRG_Runs( void ) {
++	static int lastQuality = -1;
++	int q;
++
++	trap_Cvar_Update( &vr_bloodRuns );
++	if ( !vr_bloodRuns.integer || !cg_blood.integer ) {
++		return qfalse;
++	}
++	q = CG_VR_GoreQuality();
++	if ( q != lastQuality ) {
++		// vr_goreLite: fewer runs to a wound, and fewer at once on one body
++		lastQuality = q;
++		Gore_RunsSettings( 40.0f / 70.0f, q >= 2 ? 24 : ( q == 1 ? 16 : 8 ), q >= 2 ? 1.0f : ( q == 1 ? 0.6f : 0.35f ) );
++	}
++	return qtrue;
++}
++
++// how big a wound is in TTWVR's measure (2.4 a normal bullet's), and whether it's a heavy one
++// (a big round, a head shot): the hole's radius (metres) against a 20 damage round's
++static float VRG_RunSize( float radius, qboolean exit ) {
++	return 2.4f * radius / ( exit ? 0.0198f : 0.011f ) * ( exit ? 1.15f : 1.0f );
++}
++
++static void VRG_Bleed( int body, const float *pose, const goreShot_t *r, float rIn, float rOut, qboolean heavy, qboolean stab ) {
++	vec3_t out;
++	int kind = stab ? 2 : ( heavy ? 1 : 0 );
++
++	if ( !body || !VRG_Runs() ) {
++		return;
++	}
++	VectorScale( r->restDir, -1, out );
++	Gore_Bleed( body, pose, r->restEntry, out, stab ? 2.4f : VRG_RunSize( rIn, qfalse ), kind, (unsigned)cg.time * 7919u + rand() );
++	if ( r->exited && !stab ) {
++		Gore_Bleed( body, pose, r->restExit, r->restDir, VRG_RunSize( rOut, qtrue ), kind, (unsigned)cg.time * 104729u + rand() );
++	}
++}
++
++// once a frame for a body or a head: its runs move on, and what drips off them falls
++static void VRG_RunsFrame( int entityNum, int body, const float *pose, const vec3_t origin, vec3_t axis[3] ) {
++	float drips[8 * 6];
++	vec3_t down, w, v;
++	int k, j, n;
++
++	if ( !body || !VRG_Runs() ) {
++		return;
++	}
++	for ( k = 0; k < 3; k++ ) {
++		down[k] = -axis[k][2];      // the world's down in the model's space
++	}
++	if ( VectorNormalize( down ) < 0.01f ) {
++		return;
++	}
++	n = Gore_RunsFrame( body, pose, down, cg.time, drips, 8 );
++	for ( j = 0; j < n; j++ ) {
++		VRG_ToWorld( origin, axis, drips + j * 6, w );
++		VectorClear( v );
++		for ( k = 0; k < 3; k++ ) {
++			VectorMA( v, drips[j * 6 + 3 + k], axis[k], v );
++		}
++		CG_VRB_Drip( w, v, entityNum );
++	}
++}
+ 
+ static qboolean VRG_On( void ) {
+ 	return CG_VRX_Gore( VRX_VOXEL );
+@@ -219,6 +295,7 @@ void CG_VRGore_Init( void ) {
+ 	memset( vrgPieces, 0, sizeof( vrgPieces ) );
+ 	trap_Cvar_Register( &vr_goreCell, "vr_goreVoxel", "0.4", CVAR_LATCH );   // voxel size, units (1 cm)
+ 	trap_Cvar_Register( &vr_goreDebug, "vr_goreDebug", "0", 0 );
++	trap_Cvar_Register( &vr_bloodRuns, "vr_bloodRuns", "1", CVAR_ARCHIVE );
+ 	VRG_LoadSkeleton();
+ 	vrgFleshShader = trap_R_RegisterShader( "vr_goreflesh" );
+ 	vrgInsideShader = trap_R_RegisterShader( "vr_goreinside" );
+@@ -666,6 +743,7 @@ static qboolean VRG_HeadShot( vrgEnt_t *e, const vec3_t point, const vec3_t dir,
+ 				   r.exited ? "out the other side" : "stayed in" );
+ 	}
+ 	VRG_AddSplat( e->headSplats, &e->numHeadSplats, &e->nextHeadSplat, &r, rIn, rOut );
++	VRG_Bleed( e->head, vrgIdentity, &r, rIn, rOut, qtrue, qfalse );     // (a head wound bleeds heavily)
+ 	if ( r.exited && cg_blood.integer ) {
+ 		vec3_t out;
+ 		VRG_ToWorld( e->headOrigin, e->headAxis, r.exit, out );
+@@ -751,6 +829,7 @@ static qboolean VRG_Shot( int entityNum, const vec3_t point, const vec3_t dir, i
+ 				   r.cells, r.boneCells, r.length, r.exited ? "out the back" : "stayed in" );
+ 	}
+ 	VRG_AddSplat( e->splats, &e->numSplats, &e->nextSplat, &r, rIn, rOut );
++	VRG_Bleed( e->body, e->pose, &r, rIn, rOut, rIn >= 0.0135f, qfalse );   // (a heavy round: 45 damage and up)
+ 	// an exit wound sprays out of the back
+ 	if ( r.exited && cg_blood.integer ) {
+ 		vec3_t out;
+@@ -815,6 +894,7 @@ qboolean CG_VRGore_Knife( int entityNum, const vec3_t point, const vec3_t dir, q
+ 				   through ? ", through" : "" );
+ 	}
+ 	VRG_AddSplat( e->splats, &e->numSplats, &e->nextSplat, &r, 0.008f, 0.008f );
++	VRG_Bleed( e->body, e->pose, &r, 0.008f, 0.008f, qfalse, qtrue );
+ 	if ( cg_blood.integer ) {
+ 		VRG_ToWorld( e->origin, e->axis, r.entry, out );
+ 		VectorNegate( dir, back );
+@@ -1320,7 +1400,7 @@ static void VRG_AddBodyBlood( vrgEnt_t *e, const refEntity_t *body, int trailerE
+ 		// all of it in one draw: the wounds' own, then what landed on him
+ 		float *b = e->splatDraw[0], *marks = b + trailerEnd + 2;
+ 
+-		count = VRG_AllBlood( e, e->splats, e->numSplats, e->nextSplat, qfalse, far <= 700.0f, marks, VRX_DECAL_MAX - numStains );
++		count = VRG_AllBlood( e, e->splats, e->numSplats, e->nextSplat, qfalse, far <= 700.0f && !VRG_Runs(), marks, VRX_DECAL_MAX - numStains );
+ 		memcpy( marks + count * 12, e->stains, sizeof( float ) * 12 * numStains );
+ 		count += numStains;
+ 		if ( !count ) {
+@@ -1340,7 +1420,7 @@ static void VRG_AddBodyBlood( vrgEnt_t *e, const refEntity_t *body, int trailerE
+ 	}
+ 	for ( set = 0; set < VRG_BLOOD_SETS; set++ ) {
+ 		float *b = e->splatDraw[set];
+-		if ( !vrgBloodShader[set] || ( set >= 2 && far > 700.0f ) ) {
++		if ( !vrgBloodShader[set] || ( set >= 2 && ( far > 700.0f || VRG_Runs() ) ) ) {
+ 			continue;
+ 		}
+ 		memcpy( b, e->draw, sizeof( float ) * trailerEnd );     // the pose, a cut, the holes
+@@ -1555,6 +1635,7 @@ static void VRG_DrawBody( vrgEnt_t *e, refEntity_t *body ) {
+ 	{
+ 		static const float white[3] = { 255, 255, 255 }, none[3] = { 0, 0, 0 }, up[3] = { 0, 0, 1 };
+ 		double t0 = CG_VRPerf_Now();
++		VRG_RunsFrame( e->entityNum, e->body, e->pose, body->origin, (vec3_t *)body->axis );
+ 		d = Gore_Draw( e->body, e->pose, white, none, up );
+ 		CG_VRPerf_Add( VRP_GOREDRAW, CG_VRPerf_Now() - t0 );
+ 	}
+@@ -1643,6 +1724,7 @@ static void VRG_DrawHead( vrgEnt_t *e, refEntity_t *head ) {
+ 	{
+ 		static const float white[3] = { 255, 255, 255 }, none[3] = { 0, 0, 0 }, up[3] = { 0, 0, 1 };
+ 		double t0 = CG_VRPerf_Now();
++		VRG_RunsFrame( e->entityNum, e->head, vrgIdentity, head->origin, (vec3_t *)head->axis );
+ 		d = Gore_Draw( e->head, vrgIdentity, white, none, up );
+ 		CG_VRPerf_Add( VRP_GOREDRAW, CG_VRPerf_Now() - t0 );
+ 	}
+@@ -1676,7 +1758,7 @@ static void VRG_DrawHead( vrgEnt_t *e, refEntity_t *head ) {
+ 		if ( atlas ) {      // in one draw
+ 			float *b = e->headSplatDraw[0];
+ 			refEntity_t ov;
+-			count = VRG_AllBlood( e, e->headSplats, e->numHeadSplats, e->nextHeadSplat, qtrue, qtrue, b + 4, VRG_HEAD_MARKS );
++			count = VRG_AllBlood( e, e->headSplats, e->numHeadSplats, e->nextHeadSplat, qtrue, !VRG_Runs(), b + 4, VRG_HEAD_MARKS );
+ 			if ( count ) {
+ 				b[0] = e->headDraw[0];
+ 				b[1] = e->headDraw[1];
+@@ -1694,7 +1776,7 @@ static void VRG_DrawHead( vrgEnt_t *e, refEntity_t *head ) {
+ 		for ( set = 0; set < VRG_BLOOD_SETS; set++ ) {
+ 			float *b = e->headSplatDraw[set];
+ 			refEntity_t ov;
+-			if ( !vrgBloodShader[set] ) {
++			if ( !vrgBloodShader[set] || ( set >= 2 && VRG_Runs() ) ) {
+ 				continue;
+ 			}
+ 			b[0] = e->headDraw[0];
+diff --git a/code/gore/bloodruns.cpp b/code/gore/bloodruns.cpp
+new file mode 100644
+index 0000000..ddfe189
+--- /dev/null
++++ b/code/gore/bloodruns.cpp
+@@ -0,0 +1,541 @@
++/*
++===========================================================================
++
++RealRTCW-VR
++Copyright (C) 2026 RealRTCW-VR contributors
++
++This file is part of RealRTCW-VR, a VR port of RealRTCW.
++
++RealRTCW-VR is free software: you can redistribute it and/or modify
++it under the terms of the GNU General Public License as published by
++the Free Software Foundation, either version 3 of the License, or
++(at your option) any later version.
++
++===========================================================================
++*/
++
++// bloodruns.cpp -- blood running down a body, after TTWVR by KUPOkinz (see bloodruns.h)
++//
++// TTWVR.dll v1.2 functions this follows (hand-off "Key TTWVR addresses"):
++//   0x1054d810 a wound's bleeding sites (AddWound), 0x10547740 one run's step (Step),
++//   0x1056fb50 / 0x1056f500 recording a point / trimming to 36 (Record, Trim),
++//   0x10565190 drawing the runs (Build).
++
++#include "bloodruns.h"
++
++#include <math.h>
++#include <string.h>
++#include <unordered_map>
++#include <algorithm>
++
++namespace blood {
++
++using gore::dot;
++using gore::cross;
++using gore::len;
++using gore::norm;
++
++static const int MAX_POINTS = 36;
++
++// --------------------------------------------------------------------------- the mesh
++
++void Topology::Build( const std::vector<V3> &restPos, const std::vector<V3> &restNrm, const std::vector<int> &tris, float weldDist ) {
++	tri = tris;
++	const int nv = (int)restPos.size(), nt = (int)tri.size() / 3;
++
++	// the same point of the rest pose: one id
++	weld.assign( nv, 0 );
++	{
++		std::unordered_map<uint64_t, int> cells;
++		const float inv = 1.0f / ( weldDist > 1e-9f ? weldDist : 1e-4f );
++		int next = 0;
++		for ( int v = 0; v < nv; v++ ) {
++			int64_t x = (int64_t)floorf( restPos[v].x * inv + 0.5f ), y = (int64_t)floorf( restPos[v].y * inv + 0.5f ),
++					z = (int64_t)floorf( restPos[v].z * inv + 0.5f );
++			uint64_t key = ( (uint64_t)( x & 0x1fffff ) << 42 ) | ( (uint64_t)( y & 0x1fffff ) << 21 ) | (uint64_t)( z & 0x1fffff );
++			auto it = cells.find( key );
++			if ( it == cells.end() ) {
++				cells[key] = next;
++				weld[v] = next++;
++			} else {
++				weld[v] = it->second;
++			}
++		}
++	}
++
++	// which way each triangle faces: as its vertex normals do, whatever its winding
++	flip.assign( nt, 1 );
++	std::vector<V3> faceN( nt );
++	for ( int t = 0; t < nt; t++ ) {
++		int a = tri[t * 3], b = tri[t * 3 + 1], c = tri[t * 3 + 2];
++		V3 n = cross( restPos[b] - restPos[a], restPos[c] - restPos[a] );
++		V3 vn = restNrm[a] + restNrm[b] + restNrm[c];
++		if ( dot( n, vn ) < 0 ) {
++			flip[t] = -1;
++			n = n * -1.0f;
++		}
++		faceN[t] = norm( n );
++	}
++
++	// neighbours across welded edges (so a run goes on over a seam of the texture, or onto the
++	// next surface of the model)
++	std::unordered_map<uint64_t, std::vector<int>> edges;
++	auto Key = [&]( int t, int k ) -> uint64_t {
++		int a = weld[tri[t * 3 + ( k + 1 ) % 3]], b = weld[tri[t * 3 + ( k + 2 ) % 3]];
++		if ( a > b ) {
++			std::swap( a, b );
++		}
++		return ( (uint64_t)(uint32_t)a << 32 ) | (uint32_t)b;
++	};
++	for ( int t = 0; t < nt; t++ ) {
++		for ( int k = 0; k < 3; k++ ) {
++			int a = weld[tri[t * 3 + ( k + 1 ) % 3]], b = weld[tri[t * 3 + ( k + 2 ) % 3]];
++			if ( a != b ) {
++				edges[Key( t, k )].push_back( t * 3 + k );
++			}
++		}
++	}
++	nbr.assign( nt * 3, -1 );
++	for ( int t = 0; t < nt; t++ ) {
++		for ( int k = 0; k < 3; k++ ) {
++			int a = weld[tri[t * 3 + ( k + 1 ) % 3]], b = weld[tri[t * 3 + ( k + 2 ) % 3]];
++			if ( a == b ) {
++				continue;
++			}
++			const std::vector<int> &list = edges[Key( t, k )];
++			float best = -2.0f;
++			for ( int e : list ) {
++				int o = e / 3;
++				if ( o == t ) {
++					continue;
++				}
++				// (more than two on one edge, a fin or a doubled layer: the one that carries on the
++				// surface most smoothly)
++				float d = dot( faceN[t], faceN[o] );
++				if ( d > best ) {
++					best = d;
++					nbr[t * 3 + k] = o;
++				}
++			}
++		}
++	}
++}
++
++V3 FaceNormal( const Topology &t, const std::vector<V3> &pos, int tri ) {
++	const int *v = &t.tri[tri * 3];
++	V3 n = norm( cross( pos[v[1]] - pos[v[0]], pos[v[2]] - pos[v[0]] ) );
++	return t.flip[tri] < 0 ? n * -1.0f : n;
++}
++
++V3 PointAt( const Topology &t, const std::vector<V3> &pos, int tri, const float b[3] ) {
++	const int *v = &t.tri[tri * 3];
++	return pos[v[0]] * b[0] + pos[v[1]] * b[1] + pos[v[2]] * b[2];
++}
++
++static bool Alive( const std::vector<uint8_t> *alive, int tri ) {
++	return !alive || tri >= (int)alive->size() || ( *alive )[tri];
++}
++
++// --------------------------------------------------------------------------- walking the skin
++
++enum { WALK_OK, WALK_BLOCKED, WALK_DRIP };
++
++// move a point (tri, b) by move across the posed mesh: where it would leave its triangle it
++// carries on in the neighbour, the rest of the move laid onto that one's plane. At an open edge
++// (a cut-off mesh, a neckline) that lies level it lets go (a drop); a sloping one it slides along,
++// down to its lower end. How far it went.
++static float Walk( const Topology &t, const std::vector<V3> &pos, const std::vector<uint8_t> *alive,
++				   int &tri, float b[3], V3 move, V3 down, int &result ) {
++	float went = 0;
++	result = WALK_OK;
++	for ( int hop = 0; hop < 12; hop++ ) {
++		const int *v = &t.tri[tri * 3];
++		V3 p0 = pos[v[0]], e1 = pos[v[1]] - p0, e2 = pos[v[2]] - p0;
++		V3 n = norm( cross( e1, e2 ) );
++		float want = len( move );
++		if ( want < 1e-6f ) {
++			break;
++		}
++		V3 m = move - n * dot( n, move );
++		float ml = len( m );
++		if ( ml < 1e-7f ) {
++			break;
++		}
++		m = m * ( want / ml );      // (the same length, on this triangle's plane)
++		float d11 = dot( e1, e1 ), d12 = dot( e1, e2 ), d22 = dot( e2, e2 );
++		float det = d11 * d22 - d12 * d12;
++		if ( det < 1e-12f ) {
++			result = WALK_BLOCKED;
++			break;
++		}
++		float du = ( dot( m, e1 ) * d22 - dot( m, e2 ) * d12 ) / det;
++		float dv = ( dot( m, e2 ) * d11 - dot( m, e1 ) * d12 ) / det;
++		float db[3] = { -du - dv, du, dv };
++		float tt = 1.0f;
++		int edge = -1;
++		for ( int k = 0; k < 3; k++ ) {
++			if ( db[k] < -1e-9f ) {
++				float tk = -b[k] / db[k];
++				if ( tk < tt ) {
++					tt = tk;
++					edge = k;
++				}
++			}
++		}
++		if ( tt < 0 ) {
++			tt = 0;
++		}
++		for ( int k = 0; k < 3; k++ ) {
++			b[k] += db[k] * tt;
++		}
++		went += want * tt;
++		if ( edge < 0 ) {
++			break;
++		}
++		b[edge] = 0;
++		{
++			float s = b[0] + b[1] + b[2];
++			for ( int k = 0; k < 3; k++ ) {
++				b[k] = b[k] < 0 ? 0 : b[k] / ( s > 1e-9f ? s : 1 );
++			}
++		}
++		move = m * ( 1.0f - tt );
++		int ia = ( edge + 1 ) % 3, ib = ( edge + 2 ) % 3;
++		int nb = t.nbr[tri * 3 + edge];
++		if ( nb < 0 || !Alive( alive, nb ) ) {
++			// an open edge (or the skin shot away past it)
++			V3 pa = pos[v[ia]], pb = pos[v[ib]], ed = pb - pa;
++			float el = len( ed );
++			if ( nb >= 0 || el < 1e-6f ) {
++				result = nb >= 0 ? WALK_BLOCKED : WALK_DRIP;    // (into a hole: it runs in there, out of sight)
++				break;
++			}
++			ed = ed * ( 1.0f / el );
++			if ( fabsf( dot( ed, down ) ) < 0.3f ) {
++				result = WALK_DRIP;     // level: it drips off the edge
++				break;
++			}
++			// slide along it, to its lower end
++			int lowK = dot( pb - pa, down ) > 0 ? ib : ia, highK = lowK == ia ? ib : ia;
++			float along = len( move );
++			float toLow = el * b[highK];        // how far to the lower end
++			if ( toLow < 1e-6f ) {
++				result = WALK_BLOCKED;
++				break;
++			}
++			float f = along > toLow ? 1.0f : along / toLow;
++			float moved = b[highK] * f;
++			b[highK] -= moved;
++			b[lowK] += moved;
++			went += toLow * f;
++			if ( f >= 1.0f ) {
++				result = WALK_BLOCKED;
++			}
++			break;
++		}
++		// on into the neighbour: the same point of the shared edge
++		int wa = t.weld[v[ia]], wb = t.weld[v[ib]];
++		const int *nv = &t.tri[nb * 3];
++		float nbBary[3] = { 0, 0, 0 };
++		int found = 0;
++		for ( int k = 0; k < 3; k++ ) {
++			if ( t.weld[nv[k]] == wa && !( found & 1 ) ) {
++				nbBary[k] = b[ia];
++				found |= 1;
++			} else if ( t.weld[nv[k]] == wb && !( found & 2 ) ) {
++				nbBary[k] = b[ib];
++				found |= 2;
++			}
++		}
++		if ( found != 3 ) {
++			result = WALK_BLOCKED;
++			break;
++		}
++		tri = nb;
++		memcpy( b, nbBary, sizeof( nbBary ) );
++	}
++	return went;
++}
++
++// --------------------------------------------------------------------------- the runs
++
++Bleeder::Bleeder( uint32_t seed ) : rng( seed ? seed : 0x9e3779b9u ) {}
++
++// TTWVR's: xorshift32, then (x % 100000) / 100000
++float Bleeder::Rand() {
++	rng ^= rng << 13;
++	rng ^= rng >> 17;
++	rng ^= rng << 5;
++	return ( rng % 100000u ) / 100000.0f;
++}
++
++bool Bleeder::Live() const {
++	for ( const Run &r : runs ) {
++		if ( !r.done ) {
++			return true;
++		}
++	}
++	return false;
++}
++
++int Bleeder::AddWound( const Topology &t, const std::vector<V3> &pos, const std::vector<uint8_t> *alive,
++					   int tri, const float b[3], float size, int kind, const Settings &s ) {
++	if ( tri < 0 || tri >= t.NumTris() ) {
++		return 0;
++	}
++	const bool heavy = kind == WOUND_HEAVY, stab = kind == WOUND_STAB;
++	float scale = size / 2.4f;
++	scale = scale < 0.8f ? 0.8f : ( scale > 1.6f ? 1.6f : scale );
++
++	int count = heavy ? 14 + (int)( Rand() * 10.99f ) : 3 + (int)( powf( Rand(), 1.3f ) * 17.99f );
++	int inTurn = heavy ? 8 : 4 + (int)( Rand() * 2.99f );
++	count = (int)( count * s.scale + 0.5f );
++	if ( count < 1 ) {
++		count = 1;
++	}
++	float first = 0.03f + Rand() * 0.1f, gap = 0.05f + Rand() * 0.1f;
++
++	int live = 0;
++	for ( const Run &r : runs ) {
++		live += !r.done;
++	}
++	int added = 0;
++	for ( int i = 0; i < count && live < s.maxLive; i++, live++ ) {
++		Run r;
++		r.kind = stab ? 1 : 0;
++		r.delay = i < inTurn ? first + gap * i : ( heavy ? first + 0.15f + Rand() : first + 0.3f + Rand() * 2.2f );
++		r.life = heavy ? 8 + Rand() * 16 : 3 + Rand() * 13;
++		r.speed = ( 1.6f + Rand() * 2.4f ) * s.unit;
++		r.width = ( 0.28f + Rand() * 0.17f ) * 1.5f * scale * s.unit;
++		r.seed = Rand() * 6.28f;
++		r.freq = 0.8f + Rand() * 2;
++		if ( stab ) {       // a cut: short, slow, thin
++			r.life = 1.5f + Rand() * 2.5f;
++			r.speed *= 0.6f;
++			r.width *= 0.5f;
++		}
++		// it starts a short hop from the middle of the wound, so the runs of one wound fan out a
++		// little (Real Blood's choice: TTWVR's own start wasn't recovered)
++		r.tri = tri;
++		memcpy( r.b, b, sizeof( r.b ) );
++		{
++			V3 n = FaceNormal( t, pos, tri ), u = norm( cross( n, fabsf( n.z ) < 0.9f ? V3{ 0, 0, 1 } : V3{ 1, 0, 0 } ) );
++			V3 w = cross( n, u );
++			float ang = Rand() * 6.2832f, hop = Rand() * 1.5f * r.width;
++			int res;
++			Walk( t, pos, alive, r.tri, r.b, ( u * cosf( ang ) + w * sinf( ang ) ) * hop, n * -1.0f, res );
++		}
++		runs.push_back( r );
++		added++;
++	}
++	// too many kept: the oldest finished ones go first
++	while ( (int)runs.size() > s.maxKept ) {
++		auto it = std::find_if( runs.begin(), runs.end(), []( const Run &r ) { return r.done; } );
++		if ( it == runs.end() ) {
++			it = runs.begin();
++		}
++		runs.erase( it );
++	}
++	return added;
++}
++
++void Bleeder::Record( Run &r ) {
++	r.noise = r.noise * 0.6f + ( Rand() * 0.6f + 0.7f ) * 0.4f;
++	Point p;
++	p.tri = r.tri;
++	memcpy( p.b, r.b, sizeof( p.b ) );
++	p.noise = r.noise;
++	p.age = r.age;
++	r.pts.push_back( p );
++}
++
++// full: the middle point that strays least from the line through its neighbours goes, if it
++// strays under 0.08 and they're no more than 4 apart. If none will do, the run ends.
++bool Bleeder::Trim( Run &r, const Topology &t, const std::vector<V3> &pos, const Settings &s ) {
++	int best = -1;
++	float bestDev = 0.08f * s.unit;
++	const float reach = 4.0f * s.unit;
++	for ( int i = 1; i + 1 < (int)r.pts.size(); i++ ) {
++		V3 a = PointAt( t, pos, r.pts[i - 1].tri, r.pts[i - 1].b ), m = PointAt( t, pos, r.pts[i].tri, r.pts[i].b ),
++		   c = PointAt( t, pos, r.pts[i + 1].tri, r.pts[i + 1].b );
++		V3 ac = c - a;
++		float l = len( ac );
++		if ( l > reach ) {
++			continue;
++		}
++		float dev = l > 1e-6f ? len( cross( m - a, ac ) ) / l : len( m - a );
++		if ( dev < bestDev ) {
++			bestDev = dev;
++			best = i;
++		}
++	}
++	if ( best < 0 ) {
++		return false;
++	}
++	r.pts.erase( r.pts.begin() + best );
++	return true;
++}
++
++void Bleeder::Step( const Topology &t, const std::vector<V3> &pos, const std::vector<uint8_t> *alive,
++					V3 down, float dt, const Settings &s, std::vector<Drip> *drips ) {
++	const float minStep = 0.55f * s.unit;
++	for ( Run &r : runs ) {
++		if ( r.started ) {
++			r.clock += dt;
++		}
++		if ( r.done ) {
++			continue;
++		}
++		if ( !r.started ) {
++			r.delay -= dt;
++			if ( r.delay > 0 ) {
++				continue;
++			}
++			r.started = true;
++			Record( r );        // where it starts
++		}
++		if ( !Alive( alive, r.tri ) ) {
++			r.done = true;      // the skin it was on was shot away
++			continue;
++		}
++		r.age += dt;
++		if ( r.age >= r.life ) {
++			r.done = true;
++			if ( r.dist > minStep * 0.2f ) {
++				Record( r );
++			}
++			continue;
++		}
++		float budget = powf( 1.0f - r.age / r.life, 0.7f ) * r.speed * dt;
++		for ( int guard = 0; budget > 0.0001f * s.unit && guard < 64; guard++ ) {
++			V3 n = FaceNormal( t, pos, r.tri );
++			V3 dn = down - n * dot( n, down );
++			float slope = len( dn );
++			if ( slope < 0.08f ) {
++				// flat here: it stops, or, hanging under something, it lets go as a drop
++				if ( -dot( n, down ) < -0.3f ) {
++					if ( drips ) {
++						drips->push_back( { PointAt( t, pos, r.tri, r.b ), down * ( 0.5f * r.speed ) } );
++					}
++					Record( r );
++					r.done = true;
++				}
++				break;
++			}
++			float sf = slope < 0.3f ? slope / 0.3f : 1.0f;      // flat places slow it
++			float a = sinf( r.age * r.freq * 2.7f + r.seed * 1.9f ) * 0.06f + sinf( r.age * r.freq + r.seed ) * 0.1f;
++			V3 d = dn * ( 1.0f / slope );
++			d = d * cosf( a ) + cross( n, d ) * sinf( a );      // a gentle meander
++			float step = ( minStep - r.dist ) / sf;
++			float lo = 0.01f * s.unit;
++			step = step < lo ? lo : step;
++			step = step > budget ? budget : step;
++			int res;
++			float went = Walk( t, pos, alive, r.tri, r.b, d * ( step * sf ), down, res );
++			budget -= step;
++			r.dist += went;
++			if ( r.dist >= minStep ) {
++				if ( (int)r.pts.size() >= MAX_POINTS && !Trim( r, t, pos, s ) ) {
++					r.done = true;
++					break;
++				}
++				Record( r );
++				r.dist = 0;
++			}
++			if ( res == WALK_DRIP ) {
++				if ( drips ) {
++					drips->push_back( { PointAt( t, pos, r.tri, r.b ), d * ( 0.5f * r.speed ) } );
++				}
++				Record( r );
++				r.done = true;
++				break;
++			}
++			if ( res == WALK_BLOCKED ) {
++				break;      // (stuck for now: it may go on once the body has moved)
++			}
++		}
++	}
++}
++
++// --------------------------------------------------------------------------- drawing them
++
++void Bleeder::Build( const Topology &t, const std::vector<V3> &pos, const std::vector<uint8_t> *alive, const Settings &s,
++					 float lift, std::vector<float> &xyz, std::vector<float> &nrm, std::vector<unsigned char> &rgba,
++					 std::vector<int> &idx, int maxVerts ) const {
++	const float joinDist = 4.2f * s.unit;       // (only neighbours this close are joined: a run that
++	const float widest = 1.4f * s.unit;         // crossed a seam never draws a line through the body)
++	std::vector<V3> P, N;
++	std::vector<float> W, C;
++	for ( const Run &r : runs ) {
++		if ( !r.started || r.pts.empty() ) {
++			continue;
++		}
++		const int n = (int)r.pts.size() + ( r.done ? 0 : 1 );     // (and where it has got to)
++		if ( n < 2 ) {
++			continue;
++		}
++		if ( (int)xyz.size() / 3 + n * 2 + 2 > maxVerts ) {
++			break;
++		}
++		P.resize( n );
++		N.resize( n );
++		W.resize( n );
++		C.resize( n );
++		std::vector<char> ok( n, 1 );
++		for ( int i = 0; i < n; i++ ) {
++			const bool head = i == (int)r.pts.size();
++			int tri = head ? r.tri : r.pts[i].tri;
++			const float *b = head ? r.b : r.pts[i].b;
++			float noise = head ? r.noise : r.pts[i].noise, age = head ? r.age : r.pts[i].age;
++			ok[i] = Alive( alive, tri );
++			P[i] = PointAt( t, pos, tri, b );
++			N[i] = FaceNormal( t, pos, tri );
++			// fat at the wound, thinner to the tip; older blood thinner, as if it has soaked in
++			float tt = (float)i / ( n - 1 ), u = 1.0f - tt;
++			float soak = expf( -( r.clock - age ) / 3.0f );
++			float w = ( soak * 0.25f + 0.75f ) * noise * r.width * ( 1.0f - 0.5f * tt ) * ( 0.4f * u * u + 1.0f );
++			W[i] = w > widest ? widest : w;
++			// fresh blood the reference red, drying darker
++			C[i] = expf( -( r.clock - age ) / 25.0f );
++		}
++		int base = -1;      // first vertex of the strip being drawn
++		for ( int i = 0; i < n; i++ ) {
++			bool join = i > 0 && ok[i] && ok[i - 1] && len( P[i] - P[i - 1] ) < joinDist;
++			if ( !ok[i] ) {
++				base = -1;
++				continue;
++			}
++			V3 along = ( i + 1 < n ? P[i + 1] : P[i] ) - ( i > 0 ? P[i - 1] : P[i] );
++			V3 side = norm( cross( N[i], along ) );
++			if ( len( side ) < 0.5f ) {
++				side = norm( cross( N[i], fabsf( N[i].z ) < 0.9f ? V3{ 0, 0, 1 } : V3{ 1, 0, 0 } ) );
++			}
++			V3 c = P[i] + N[i] * lift;
++			float hw = W[i] * 0.5f;
++			if ( i == n - 1 ) {
++				hw *= 0.35f;        // (the tip comes to a rounded point)
++			}
++			int v0 = (int)xyz.size() / 3;
++			V3 q[2] = { c - side * hw, c + side * hw };
++			// TTWVR's reference blood, linear (0.224, 0.016, 0): about (130, 34, 0) on screen,
++			// darkened under the body's own lighting (vr_goreflesh)
++			float f = C[i], k = 0.62f + 0.38f * f;
++			unsigned char col[4] = { (unsigned char)( 128 * k ), (unsigned char)( ( 8 + 6 * f ) * k ), (unsigned char)( 4 * k ), 255 };
++			for ( int e = 0; e < 2; e++ ) {
++				xyz.push_back( q[e].x ); xyz.push_back( q[e].y ); xyz.push_back( q[e].z );
++				nrm.push_back( N[i].x ); nrm.push_back( N[i].y ); nrm.push_back( N[i].z );
++				for ( int k2 = 0; k2 < 4; k2++ ) {
++					rgba.push_back( col[k2] );
++				}
++			}
++			if ( join && base >= 0 ) {
++				int p0 = v0 - 2;
++				idx.push_back( p0 ); idx.push_back( p0 + 1 ); idx.push_back( v0 + 1 );
++				idx.push_back( p0 ); idx.push_back( v0 + 1 ); idx.push_back( v0 );
++			}
++			base = v0;
++		}
++	}
++}
++
++}   // namespace blood
+diff --git a/code/gore/bloodruns.h b/code/gore/bloodruns.h
+new file mode 100644
+index 0000000..0c94f18
+--- /dev/null
++++ b/code/gore/bloodruns.h
+@@ -0,0 +1,134 @@
++/*
++===========================================================================
++
++RealRTCW-VR
++Copyright (C) 2026 RealRTCW-VR contributors
++
++This file is part of RealRTCW-VR, a VR port of RealRTCW.
++
++RealRTCW-VR is free software: you can redistribute it and/or modify
++it under the terms of the GNU General Public License as published by
++the Free Software Foundation, either version 3 of the License, or
++(at your option) any later version.
++
++===========================================================================
++*/
++
++// bloodruns.h -- blood running down a body, after TTWVR by KUPOkinz (the Dynamic Blood System)
++//
++// The design and every number here are KUPOkinz's, from TTWVR (Tale of Two Wastelands VR, a VR
++// mod for Fallout: New Vegas), reverse-engineered from TTWVR.dll v1.2 with his permission and
++// handed over as "Dynamic Blood System hand-off". Credit him in anything that uses it.
++//
++// A wound starts a handful of runs (3 to 24). Each run walks the body's own posed mesh one
++// triangle at a time, down the way gravity pulls across the skin today, with a gentle meander,
++// and records where it has been as triangle + barycentric points, so the trail stays glued to
++// the skin however the body moves afterwards. A run that ends up hanging under an overhang (a
++// chin, an arm) lets go as a falling drop. Nothing here knows the game: it needs a posed mesh
++// (positions, triangles, welded vertex ids), the way down and a time step, and gives back the
++// trails as ribbons lying on the skin, and the drops that fell.
++//
++// Units: TTWVR's are 70 a metre; RealRTCW's about 40 a metre. Every length and speed is
++// multiplied by Settings::unit (40 / 70 = 0.5714 here).
++
++#ifndef GORE_BLOODRUNS_H
++#define GORE_BLOODRUNS_H
++
++#include "gorecore.h"
++
++#include <vector>
++#include <stdint.h>
++
++namespace blood {
++
++using gore::V3;
++
++// a mesh's shape that doesn't change as it moves: its triangles (3 vertex indexes each), which
++// vertexes are the same point of the rest pose (welded: across UV and normal seams and from one
++// surface to the next), each triangle's neighbour across each of its edges (edge k is the one
++// opposite vertex k; -1 an open edge), and which way each triangle really faces (+1 / -1:
++// models often have flipped winding, so the vertex normals decide)
++struct Topology {
++	std::vector<int> tri;
++	std::vector<int> weld;
++	std::vector<int> nbr;
++	std::vector<signed char> flip;
++	int NumTris() const { return (int)tri.size() / 3; }
++	// restPos and restNrm: one per vertex
++	void Build( const std::vector<V3> &restPos, const std::vector<V3> &restNrm, const std::vector<int> &tris, float weldDist );
++};
++
++struct Settings {
++	float unit = 40.0f / 70.0f;     // game units per TTWVR unit
++	int maxLive = 24;               // bleeding sites on one body at once (TTWVR's 24)
++	int maxKept = 64;               // runs kept (drawn) on one body, finished ones included
++	float scale = 1.0f;             // runs per wound (vr_goreLite takes fewer)
++};
++
++struct Point {
++	int tri;
++	float b[3];
++	float noise, age;
++};
++
++struct Run {
++	int tri = -1;
++	float b[3] = { 0, 0, 0 };
++	float delay = 0, age = 0, life = 1, speed = 1, width = 0.3f;
++	float seed = 0, freq = 1;
++	float dist = 0, noise = 1;
++	float clock = 0;                // since it started (keeps going once it has stopped: it soaks in)
++	bool started = false, done = false;
++	int kind = 0;                   // 0 a bullet's run, 1 a cut's
++	std::vector<Point> pts;
++};
++
++struct Drip {
++	V3 pos, vel;                    // mesh space
++};
++
++// enum for AddWound's kind
++enum { WOUND_BULLET = 0, WOUND_HEAVY = 1, WOUND_STAB = 2 };
++
++class Bleeder {
++public:
++	explicit Bleeder( uint32_t seed = 0x9e3779b9u );
++
++	// a wound on triangle tri at barycentrics b (pos: the mesh as posed now). size: the wound's
++	// size in TTWVR's measure (2.4 a normal bullet wound). Returns the runs it started.
++	int AddWound( const Topology &t, const std::vector<V3> &pos, const std::vector<uint8_t> *alive,
++				  int tri, const float b[3], float size, int kind, const Settings &s );
++
++	// one fixed step (TTWVR steps at 60 Hz): down is the way gravity pulls, in the mesh's space
++	// (unit length). Drops that fall off are added to drips.
++	void Step( const Topology &t, const std::vector<V3> &pos, const std::vector<uint8_t> *alive,
++			   V3 down, float dt, const Settings &s, std::vector<Drip> *drips );
++
++	bool Live() const;              // anything still running (or about to)
++	bool Empty() const { return runs.empty(); }
++	void Clear() { runs.clear(); }
++
++	// the trails as ribbons on the skin: 2 vertexes a point (xyz, the skin's normal there, RGBA),
++	// 6 indexes a stretch. lift: how far off the skin (units).
++	void Build( const Topology &t, const std::vector<V3> &pos, const std::vector<uint8_t> *alive, const Settings &s,
++				float lift, std::vector<float> &xyz, std::vector<float> &nrm, std::vector<unsigned char> &rgba,
++				std::vector<int> &idx, int maxVerts ) const;
++
++	const std::vector<Run> &Runs() const { return runs; }
++
++private:
++	uint32_t rng;
++	std::vector<Run> runs;
++
++	float Rand();
++	void Record( Run &r );
++	bool Trim( Run &r, const Topology &t, const std::vector<V3> &pos, const Settings &s );
++};
++
++// where a point of the mesh is now, and which way the skin faces there
++V3 PointAt( const Topology &t, const std::vector<V3> &pos, int tri, const float b[3] );
++V3 FaceNormal( const Topology &t, const std::vector<V3> &pos, int tri );
++
++}   // namespace blood
++
++#endif
+diff --git a/docs/BLOOD-RUNS.md b/docs/BLOOD-RUNS.md
+new file mode 100644
+index 0000000..14d9bf8
+--- /dev/null
++++ b/docs/BLOOD-RUNS.md
+@@ -0,0 +1,43 @@
++# Blood runs (vr_bloodRuns)
++
++Blood runs down wounded bodies and down walls the way it does in **TTWVR by KUPOkinz**, a VR mod
++for Fallout: New Vegas. The design and every number come from KUPOkinz's Dynamic Blood System,
++reverse-engineered from `TTWVR.dll` v1.2 with his permission. Thanks to KUPOkinz: credit him in
++anything that uses this.
++
++## On bodies (code/gore/bloodruns.cpp, glue in code/cgame/cg_gore.cpp and cg_vrgore.c)
++
++- Each bullet wound starts 3 to 20 runs (heavy hits, meaning rounds of 45 damage and up and head
++  shots, start 14 to 24). The first 4 to 6 start one after another, and the rest start up to
++  2.5 s later. A knife wound starts short, thin, slow runs. One body has at most 24 running at once.
++- Each run walks the character's own skin mesh one triangle at a time, downhill as the body is
++  posed right now, with a gentle meander. It crosses texture seams and goes from one surface of
++  the model to the next. Its trail is stored as triangle + barycentric points, so it stays glued
++  to the skin when the body falls, ragdolls or is carried.
++- A run that ends up hanging under the body (a chin, an arm, the bottom of a cut-off mesh) lets
++  go as a falling drop (vr_bloodFX drop, which marks where it lands). A run stops where the skin
++  is shot away.
++- Runs are drawn as thin ribbons lying on the skin, fat at the wound and thin at the tip, darker
++  as they dry. They are added to the wound-wall flesh draw (vr_goreflesh), so they are lit
++  exactly like the body and need no new shaders or renderer.
++- They replace the old single Overgrowth-style trail. The soak stain round each hole stays.
++
++## On walls (code/cgame/cg_vrblood.c, VRW_*)
++
++- Drops that land on a steep surface (a wall) collect in small cells. Once enough has gathered,
++  it runs down the wall with TTWVR's meander, speed, soak-in rate (30 % of runs soak in fast and
++  stay short), beads and width wobble. It stops, drips off an overhang, pools where it reaches a
++  floor, or falls off an edge.
++- Drawn with RTCW-VR's own pool blood (vr_bloodpool) across its middle.
++
++## Settings
++
++- `vr_bloodRuns 1` (default) turns it on. `vr_bloodRuns 0` brings back the old trail and no wall runs.
++- `vr_goreLite 1` / `2` give fewer runs per wound (60 % / 35 %) and fewer running at once (16 / 8).
++- `cg_blood 0` turns off all blood, as before.
++- Needs the voxel gore on (g_vrx gore settings), because the runs walk the voxel gore's copy of the skin.
++
++## Units
++
++TTWVR uses 70 units a metre and RealRTCW about 40, so every length and speed is multiplied by
++40/70 = 0.57.
+-- 
+2.43.0
+

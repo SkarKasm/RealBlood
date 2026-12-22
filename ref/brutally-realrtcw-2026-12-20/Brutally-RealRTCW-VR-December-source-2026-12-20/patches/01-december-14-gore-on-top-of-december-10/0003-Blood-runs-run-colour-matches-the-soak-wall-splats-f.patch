@@ -1,0 +1,311 @@
+From a19833315a23f82ae8e35aa6a7910b056d3b8f7a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 19:14:49 +0000
+Subject: [PATCH 3/6] Blood runs: run colour matches the soak; wall splats from
+ bloodstain physics
+
+Splats stretched by impact angle (snapped to TTWVR's 84..13 degrees), spread
+from Reynolds/Weber numbers, satellites on hard hits, grazing drops skid on;
+the mist lands too, so walls get a cone of fine streaks and more wall runs.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01LfeCy6TqwJNEgoZPDUvhBq
+---
+ code/cgame/cg_local.h   |   4 +-
+ code/cgame/cg_marks.c   |  78 +++++++++++++++++++++++++++++
+ code/cgame/cg_vrblood.c | 106 ++++++++++++++++++++++++++++++++++++++--
+ code/gore/bloodruns.cpp |  10 ++--
+ 4 files changed, 188 insertions(+), 10 deletions(-)
+
+diff --git a/code/cgame/cg_local.h b/code/cgame/cg_local.h
+index 551d031..09c53a3 100644
+--- a/code/cgame/cg_local.h
++++ b/code/cgame/cg_local.h
+@@ -74,7 +74,7 @@ If you have questions concerning this license or the applicable additional terms
+ #define MAX_STEP_CHANGE     32
+ 
+ #define MAX_VERTS_ON_POLY   64
+-#define MAX_MARK_POLYS      1024
++#define MAX_MARK_POLYS      3072        // RealRTCW-VR: blood splats on the walls (was 1024)
+ 
+ #define STAT_MINUS          10  // num frame for '-' stats digit
+ 
+@@ -2423,6 +2423,8 @@ void CG_AddBulletParticles( vec3_t origin, vec3_t dir, int speed, int duration,
+ //
+ void    CG_InitMarkPolys( void );
+ void    CG_AddMarks( void );
++void    CG_ImpactMarkStretch( qhandle_t markShader, const vec3_t origin, const vec3_t dir, const vec3_t along,
++							  float halfLen, float halfWid, float red, float green, float blue, float alpha, int duration );
+ void    CG_ImpactMark( qhandle_t markShader,
+ 					   const vec3_t origin, const vec3_t dir,
+ 					   float orientation,
+diff --git a/code/cgame/cg_marks.c b/code/cgame/cg_marks.c
+index 730ae0c..7f9f5a7 100644
+--- a/code/cgame/cg_marks.c
++++ b/code/cgame/cg_marks.c
+@@ -265,6 +265,84 @@ void CG_ImpactMark( qhandle_t markShader, const vec3_t origin, const vec3_t dir,
+ }
+ 
+ 
++/*
++=================
++CG_ImpactMarkStretch
++
++RealRTCW-VR: a mark drawn out along a direction (a splat of blood that hit the wall at a slant):
++halfLen along along (laid onto the surface), halfWid across it. Otherwise as CG_ImpactMark.
++=================
++*/
++void CG_ImpactMarkStretch( qhandle_t markShader, const vec3_t origin, const vec3_t dir, const vec3_t along,
++						   float halfLen, float halfWid, float red, float green, float blue, float alpha, int duration ) {
++	vec3_t axis[3];
++	vec3_t originalPoints[4];
++	vec3_t projection;
++	byte colors[4];
++	int i, j, numFragments;
++	markFragment_t markFragments[MAX_MARK_FRAGMENTS], *mf;
++	vec5_t markPoints[MAX_MARK_POINTS];
++	float big;
++
++	if ( !cg_markTime.integer || halfLen <= 0 || halfWid <= 0 ) {
++		return;
++	}
++	if ( duration < 0 ) {
++		duration = cg_markTime.integer;
++	}
++	VectorNormalize2( dir, axis[0] );
++	VectorMA( along, -DotProduct( along, axis[0] ), axis[0], axis[1] );
++	if ( VectorNormalize( axis[1] ) < 0.01f ) {
++		PerpendicularVector( axis[1], axis[0] );
++	}
++	CrossProduct( axis[0], axis[1], axis[2] );
++	for ( i = 0 ; i < 3 ; i++ ) {
++		originalPoints[0][i] = origin[i] - halfLen * axis[1][i] - halfWid * axis[2][i];
++		originalPoints[1][i] = origin[i] + halfLen * axis[1][i] - halfWid * axis[2][i];
++		originalPoints[2][i] = origin[i] + halfLen * axis[1][i] + halfWid * axis[2][i];
++		originalPoints[3][i] = origin[i] - halfLen * axis[1][i] + halfWid * axis[2][i];
++	}
++	big = halfLen > halfWid ? halfLen : halfWid;
++	VectorScale( dir, big * 2, projection );
++	numFragments = trap_CM_MarkFragments( 0, (void *)originalPoints, projection, MAX_MARK_POINTS, (float *)&markPoints[0],
++										  MAX_MARK_FRAGMENTS, markFragments );
++	colors[0] = red * 255;
++	colors[1] = green * 255;
++	colors[2] = blue * 255;
++	colors[3] = alpha * 255;
++	for ( i = 0, mf = markFragments ; i < numFragments ; i++, mf++ ) {
++		polyVert_t *v;
++		polyVert_t verts[MAX_VERTS_ON_POLY];
++		markPoly_t *mark;
++		if ( mf->numPoints < 0 ) {
++			mf->numPoints *= -1;
++		}
++		if ( mf->numPoints > MAX_VERTS_ON_POLY ) {
++			mf->numPoints = MAX_VERTS_ON_POLY;
++		}
++		for ( j = 0, v = verts ; j < mf->numPoints ; j++, v++ ) {
++			vec3_t delta;
++			VectorCopy( markPoints[mf->firstPoint + j], v->xyz );
++			VectorSubtract( v->xyz, origin, delta );
++			v->st[0] = 0.5f + DotProduct( delta, axis[1] ) * 0.5f / halfLen;
++			v->st[1] = 0.5f + DotProduct( delta, axis[2] ) * 0.5f / halfWid;
++			*(int *)v->modulate = *(int *)colors;
++		}
++		mark = CG_AllocMark( cg.time + duration );
++		mark->time = cg.time;
++		mark->alphaFade = qfalse;
++		mark->markShader = markShader;
++		mark->poly.numVerts = mf->numPoints;
++		mark->color[0] = red;
++		mark->color[1] = green;
++		mark->color[2] = blue;
++		mark->color[3] = alpha;
++		mark->duration = duration;
++		memcpy( mark->verts, verts, mf->numPoints * sizeof( verts[0] ) );
++	}
++}
++
++
+ /*
+ ===============
+ CG_AddMarks
+diff --git a/code/cgame/cg_vrblood.c b/code/cgame/cg_vrblood.c
+index db0573a..ecf79a4 100644
+--- a/code/cgame/cg_vrblood.c
++++ b/code/cgame/cg_vrblood.c
+@@ -20,7 +20,7 @@
+ #define VRB_MAX         2048
+ #define VRB_GRAVITY     800.0f
+ #define VRB_TRACE_MS    40          // each drop checks for the world this often
+-#define VRB_MAX_MARKS   40          // spots a second at most (marks share one pool)
++#define VRB_MAX_MARKS   160         // spots a second at most (marks share one pool)
+ #define VRB_MAX_BODIES  16
+ #define VRB_MAX_CAPS    48
+ #define VRB_BREAK       7.0f        // a stream's drops further apart than this: it has broken into drops
+@@ -35,6 +35,7 @@ typedef struct {
+ 	qboolean mark;                  // leaves a spot where it lands
+ 	int     owner;                  // whose blood (-1 nobody's)
+ 	qboolean clear;                 // out of its owner's body (before that it can't land on him)
++	qboolean glanced;               // it has skidded off something once already
+ 	int     prev, prevBorn;         // a stream: the drop before it, joined to it by the ribbon
+ } vrDrop_t;
+ 
+@@ -544,6 +545,93 @@ static qboolean VRB_HitBodies( vrDrop_t *d ) {
+ 	return qfalse;
+ }
+ 
++static qboolean VRW_On( void );
++
++/*
++=================
++VRB_Splat (vr_bloodRuns)
++
++The stain a drop leaves where it hits, from bloodstain physics, as TTWVR does it (KUPOkinz):
++blood 1060 kg/m3, viscosity 0.004 Pa s, surface tension 0.055 N/m. The impact angle (snapped
++to 84, 66, 52, 41, 31, 22 or 13 degrees) draws it out along the way it was going, from round
++square on to four times as long as wide at a shallow angle; how hard it hit (its Reynolds and
++Weber numbers) sets how far it spreads (1.1 to 5.5 times the drop); a hard hit throws a few
++satellite drops round it. A drop that only grazes the wall (under 0.34 of its speed into it)
++skids off along it instead (VRB_Glance). Drawn with the game's own blood spots, stretched.
++=================
++*/
++static void VRB_Splat( vrDrop_t *d, const vec3_t at, const vec3_t n, int life ) {
++	static const float snaps[7] = { 84, 66, 52, 41, 31, 22, 13 };
++	vec3_t vdir, along, side, p;
++	float speed, c, theta, best = 999, snapped = 84, elong, D, vn, Re, We, spread, r, lo, hi;
++	int i, k, sats;
++
++	speed = VectorNormalize2( d->vel, vdir );
++	if ( speed < 1 ) {
++		VectorSet( vdir, 0, 0, -1 );
++		speed = 1;
++	}
++	c = -DotProduct( n, vdir );
++	c = c < 0.05f ? 0.05f : c;
++	theta = RAD2DEG( asin( c > 1 ? 1 : c ) );
++	for ( i = 0; i < 7; i++ ) {
++		if ( fabs( snaps[i] - theta ) < best ) {
++			best = fabs( snaps[i] - theta );
++			snapped = snaps[i];
++		}
++	}
++	elong = sin( DEG2RAD( 84 ) ) / sin( DEG2RAD( snapped > 2 ? snapped : 2 ) );
++	elong = elong < 1 ? 1 : ( elong > 4 ? 4 : elong );
++	// the drop: its size in metres, how fast it hit (into the wall), RealRTCW's 40 units a metre
++	D = d->size * 0.008f;
++	vn = speed * c / 40.0f;
++	Re = 1060.0f * vn * D / 0.004f;
++	We = 1060.0f * vn * vn * D / 0.055f;
++	spread = 0.61f * pow( Re * sqrt( We ) + 1, 1.0f / 6.0f );       // (Scheller & Bousfield: 0.61 (Re^2 Oh)^1/6)
++	spread = spread < 1.1f ? 1.1f : ( spread > 5.5f ? 5.5f : spread );
++	r = D * spread * 40.0f * 0.5f;      // the stain's half width, units
++	lo = d->kind == VRB_MIST ? 0.25f : d->kind == VRB_GLOB ? 0.9f : 0.5f;
++	hi = d->kind == VRB_MIST ? 1.2f : d->kind == VRB_GLOB ? 3.5f : 1.8f;
++	r = r < lo ? lo : ( r > hi ? hi : r );
++	VectorMA( vdir, c, n, along );      // the way it was going, along the wall
++	if ( VectorNormalize( along ) < 0.01f ) {
++		PerpendicularVector( along, n );
++	}
++	CrossProduct( n, along, side );
++	// (a long streak lies ahead of where it first touched: the tail runs on the way it went)
++	VectorMA( at, r * ( elong - 1 ) * 0.5f, along, p );
++	CG_ImpactMarkStretch( vrbDots[rand() % 5], p, n, along, r * elong, r, 1, 1, 1, 1, life );
++	// a hard hit: satellite drops thrown out round it, most of them ahead
++	if ( We > 200 && spread > 2 ) {
++		sats = We > 600 ? 3 + rand() % 4 : 2 + rand() % 3;
++		for ( k = 0; k < sats; k++ ) {
++			float ahead = r * elong * ( 1.2f + random() * 1.8f ), off = crandom() * r * 1.6f, sr = r * ( 0.15f + random() * 0.2f );
++			VectorMA( at, ahead, along, p );
++			VectorMA( p, off, side, p );
++			CG_ImpactMarkStretch( vrbDots[rand() % 5], p, n, along, sr * ( 1 + ( elong - 1 ) * 0.6f ), sr, 1, 1, 1, 1, life );
++		}
++	}
++}
++
++// a drop that only grazes a surface skids off along it (TTWVR: its speed into it under 0.34 of
++// its speed), leaving a thin streak where it touched
++static qboolean VRB_Glance( vrDrop_t *d, const trace_t *tr ) {
++	float speed = VectorLength( d->vel ), vn = -DotProduct( d->vel, tr->plane.normal );
++
++	if ( d->glanced || speed < 60 || vn < 0 || vn >= 0.34f * speed || !VRW_On() ) {
++		return qfalse;
++	}
++	d->glanced = qtrue;
++	if ( d->kind != VRB_MIST || ( rand() & 1 ) ) {
++		VRB_Splat( d, tr->endpos, tr->plane.normal, cg_bloodTime.integer > 0 ? cg_bloodTime.integer * 1000 : 60000 );
++	}
++	VectorMA( d->vel, vn, tr->plane.normal, d->vel );      // along the surface,
++	VectorScale( d->vel, 0.6f, d->vel );                    // slowed
++	VectorMA( tr->endpos, 0.3f, tr->plane.normal, d->pos );
++	VectorCopy( d->pos, d->traced );
++	return qtrue;
++}
++
+ static void VRB_Mark( vrDrop_t *d, const trace_t *tr ) {
+ 	int sec = cg.time / 1000;
+ 	float r;
+@@ -556,6 +644,10 @@ static void VRB_Mark( vrDrop_t *d, const trace_t *tr ) {
+ 		return;
+ 	}
+ 	vrbMarksThisSecond++;
++	if ( VRW_On() ) {
++		VRB_Splat( d, tr->endpos, tr->plane.normal, cg_bloodTime.integer > 0 ? cg_bloodTime.integer * 1000 : 60000 );
++		return;
++	}
+ 	r = d->kind == VRB_GLOB ? 2.0f + random() * 3.5f : d->kind == VRB_DRIP ? 1.0f + random() * 1.5f : 1.5f + random() * 2.0f;
+ 	CG_ImpactMark( vrbDots[rand() % 5], tr->endpos, tr->plane.normal, random() * 360, 1, 1, 1, 1, qfalse, r, qfalse,
+ 				   cg_bloodTime.integer > 0 ? cg_bloodTime.integer * 1000 : 60000 );
+@@ -788,9 +880,9 @@ units a metre to RealRTCW's 40 (VRW_UNIT). Drawn as a ribbon of RTCW-VR's own po
+ #define VRW_RUNS        64          // kept (drawn)
+ #define VRW_LIVE        32          // running at once
+ #define VRW_PTS         48
+-#define VRW_CELL        1.2f        // units: where blood collects (TTWVR's 1.2, not scaled: drops land more sparsely here)
++#define VRW_CELL        2.0f        // units: where blood collects (TTWVR's 1.2, made bigger: fewer drops land here)
+ #define VRW_START       0.08f       // how much a cell takes to start running
+-#define VRW_PER_DROP    0.12f       // a landed drop's blood (its size squared) in TTWVR's measure
++#define VRW_PER_DROP    0.25f       // a landed drop's blood (its size squared) in TTWVR's measure
+ 
+ typedef struct {
+ 	vec3_t  pos, n;
+@@ -1148,12 +1240,16 @@ void CG_VRB_AddDrops( void ) {
+ 				d->life = 0;
+ 				continue;
+ 			}
+-			if ( d->kind != VRB_MIST && cg.time - d->lastTrace >= VRB_TRACE_MS ) {
++			// (vr_bloodRuns: the mist too lands, a cone of fine streaks on the wall behind)
++			if ( ( d->kind != VRB_MIST || VRW_On() ) && cg.time - d->lastTrace >= VRB_TRACE_MS ) {
+ 				trace_t tr;
+ 				trap_CM_BoxTrace( &tr, d->traced, d->pos, NULL, NULL, 0, MASK_SOLID );
+ 				d->lastTrace = cg.time;
++				if ( !tr.startsolid && tr.fraction < 1.0f && VRB_Glance( d, &tr ) ) {
++					continue;
++				}
+ 				if ( tr.fraction < 1.0f || tr.startsolid ) {
+-					if ( d->mark && !tr.startsolid ) {
++					if ( ( d->mark || d->kind == VRB_MIST ) && !tr.startsolid ) {
+ 						VRB_Mark( d, &tr );
+ 						VRW_Land( tr.endpos, tr.plane.normal, d->amount );
+ 					}
+diff --git a/code/gore/bloodruns.cpp b/code/gore/bloodruns.cpp
+index ddfe189..4b7ff94 100644
+--- a/code/gore/bloodruns.cpp
++++ b/code/gore/bloodruns.cpp
+@@ -517,10 +517,12 @@ void Bleeder::Build( const Topology &t, const std::vector<V3> &pos, const std::v
+ 			}
+ 			int v0 = (int)xyz.size() / 3;
+ 			V3 q[2] = { c - side * hw, c + side * hw };
+-			// TTWVR's reference blood, linear (0.224, 0.016, 0): about (130, 34, 0) on screen,
+-			// darkened under the body's own lighting (vr_goreflesh)
+-			float f = C[i], k = 0.62f + 0.38f * f;
+-			unsigned char col[4] = { (unsigned char)( 128 * k ), (unsigned char)( ( 8 + 6 * f ) * k ), (unsigned char)( 4 * k ), 255 };
++			// the colour of the soak round the wounds (bloodatlas.tga's blood, RTCW's own body blood
++			// bpblood.tga: on average (37, 2, 0), lit as the body is), so a run and the stain it
++			// comes out of are one blood; a little darker as it dries. (vr_goreflesh multiplies by
++			// its grey detail texture twice over: on average nothing.)
++			float f = C[i], k = 0.78f + 0.22f * f;
++			unsigned char col[4] = { (unsigned char)( 40 * k + 0.5f ), (unsigned char)( 2.5f * k + 0.5f ), 0, 255 };
+ 			for ( int e = 0; e < 2; e++ ) {
+ 				xyz.push_back( q[e].x ); xyz.push_back( q[e].y ); xyz.push_back( q[e].z );
+ 				nrm.push_back( N[i].x ); nrm.push_back( N[i].y ); nrm.push_back( N[i].z );
+-- 
+2.43.0
+

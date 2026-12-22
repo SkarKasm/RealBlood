@@ -1,0 +1,293 @@
+From e9d0ae9e4732c7756addd772d58990e0f4fa46db Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 19:31:10 +0000
+Subject: [PATCH 4/6] Blood landing on bodies: bigger marks, own spray lands,
+ big drops run on (TTWVR)
+
+vr_bloodDebug 1 prints how many drops landed on bodies and on the world each second.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01LfeCy6TqwJNEgoZPDUvhBq
+---
+ code/cgame/cg_gore.cpp   | 18 ++++++++++++++++++
+ code/cgame/cg_gore.h     |  2 ++
+ code/cgame/cg_local.h    |  2 ++
+ code/cgame/cg_vrblood.c  | 34 ++++++++++++++++++++++++++++++++--
+ code/cgame/cg_vrextras.c | 12 ++++++++----
+ code/cgame/cg_vrgore.c   | 38 ++++++++++++++++++++++++++++++++++++++
+ code/gore/bloodruns.cpp  | 11 ++++++++++-
+ code/gore/bloodruns.h    |  2 +-
+ 8 files changed, 111 insertions(+), 8 deletions(-)
+
+diff --git a/code/cgame/cg_gore.cpp b/code/cgame/cg_gore.cpp
+index d7618e0..4888ffc 100644
+--- a/code/cgame/cg_gore.cpp
++++ b/code/cgame/cg_gore.cpp
+@@ -2183,6 +2183,24 @@ int Gore_RunsFrame( int body, const float *pose, const float down[3], int timeMs
+ 	return n;
+ }
+ 
++int Gore_PoseToRest( int body, const float *pose, const float in[3], float out[3] ) {
++	Body *b = GetBody( body );
++	Model *m = b ? GetModel( b->model ) : nullptr;
++	int bone, child;
++	if ( !m || !pose ) {
++		return 0;
++	}
++	if ( m->numBones == 1 ) {
++		bone = 0;
++	} else if ( !NearBone( m, pose, ToV3( in ), bone, child ) ) {
++		return 0;
++	}
++	Xf toRest = Mul( m->rest[bone], Inverse( PoseBone( pose, bone ) ) );
++	V3 r = Point( toRest, ToV3( in ) );
++	out[0] = r.x; out[1] = r.y; out[2] = r.z;
++	return 1;
++}
++
+ int Gore_RunsCount( int body, int *live ) {
+ 	Body *b = GetBody( body );
+ 	int all = 0, on = 0;
+diff --git a/code/cgame/cg_gore.h b/code/cgame/cg_gore.h
+index 58e6823..d70a107 100644
+--- a/code/cgame/cg_gore.h
++++ b/code/cgame/cg_gore.h
+@@ -117,6 +117,8 @@ int         Gore_Bleed( int body, const float *pose, const float restPoint[3], c
+ // how fast, model space), how many.
+ int         Gore_RunsFrame( int body, const float *pose, const float down[3], int timeMs, float *drips, int maxDrips );
+ int         Gore_RunsCount( int body, int *live );
++// a point of the pose (model space) in the rest pose, by the bone it's nearest
++int         Gore_PoseToRest( int body, const float *pose, const float in[3], float out[3] );
+ 
+ // the body's holes and flesh to draw it in pose; light: ambient and directed colour (0..255)
+ // and the direction it comes from, in the model's space. Valid until the next call for it.
+diff --git a/code/cgame/cg_local.h b/code/cgame/cg_local.h
+index 09c53a3..17cb716 100644
+--- a/code/cgame/cg_local.h
++++ b/code/cgame/cg_local.h
+@@ -2936,9 +2936,11 @@ typedef struct {
+ } vrbWound_t;
+ enum { VRB_ARTERY = 1, VRB_FLOW, VRB_SEEP };
+ qboolean    CG_VRB_On( void );
++qboolean    CG_VRB_RunsOn( void );     // vr_bloodRuns
+ qboolean    CG_VRB_Near( const vec3_t org, float radius );
+ void        CG_VRB_Body( int entityNum, int numCaps, vec3_t a[], vec3_t b[], const float *r, const int *bone );
+ void        CG_VRX_BloodOnBody( int entityNum, int bone, const vec3_t point, const vec3_t normal, const vec3_t dir, float amount );
++void        CG_VRGore_DropLanded( int entityNum, const vec3_t point, const vec3_t normal, float amount );     // cg_vrgore.c
+ void        CG_VRB_Spurt( const vec3_t origin, const vec3_t dir, float speed, int count, float spread );
+ void        CG_VRB_Drip( const vec3_t pos, const vec3_t vel, int owner );   // a drop off a wound: it marks what it lands on
+ void        CG_VRB_Impact( const vec3_t point, const vec3_t dir, int entityNum );
+diff --git a/code/cgame/cg_vrblood.c b/code/cgame/cg_vrblood.c
+index ecf79a4..445cfd4 100644
+--- a/code/cgame/cg_vrblood.c
++++ b/code/cgame/cg_vrblood.c
+@@ -475,6 +475,8 @@ static float VRB_SegSeg( const vec3_t p0, const vec3_t p1, const vec3_t q0, cons
+ }
+ 
+ // did this drop, moving from d->last to d->pos, land on anyone drawn this frame?
++static qboolean VRW_On( void );
++static int vrbOnBodies, vrbOnWorld, vrbDebugSecond;      // vr_bloodDebug: drops that landed this second
+ static qboolean VRB_HitBodies( vrDrop_t *d ) {
+ 	int i, j, k;
+ 	vec3_t lo, hi, mid;
+@@ -521,8 +523,10 @@ static qboolean VRB_HitBodies( vrDrop_t *d ) {
+ 			}
+ 		}
+ 		if ( own && !d->clear ) {
+-			// still coming out of him: it can land on him once it has left him
+-			if ( bj < 0 ) {
++			// still coming out of him: it can land on him once it has left him (vr_bloodRuns:
++			// or once it has flown a moment, so the spray of a shot spatters his own shoulders
++			// and back, as TTWVR's does)
++			if ( bj < 0 || ( cg.time - d->born > 90 && VRW_On() ) ) {
+ 				d->clear = qtrue;
+ 			}
+ 			continue;
+@@ -539,6 +543,7 @@ static qboolean VRB_HitBodies( vrDrop_t *d ) {
+ 			}
+ 			VectorMA( bq, bd->r[bj], nrm, at );
+ 			CG_VRX_BloodOnBody( bd->entityNum, bd->bone[bj], at, nrm, d->vel, d->amount );
++			vrbOnBodies++;
+ 			return qtrue;
+ 		}
+ 	}
+@@ -547,6 +552,10 @@ static qboolean VRB_HitBodies( vrDrop_t *d ) {
+ 
+ static qboolean VRW_On( void );
+ 
++qboolean CG_VRB_RunsOn( void ) {
++	return CG_VRB_On() && VRW_On();
++}
++
+ /*
+ =================
+ VRB_Splat (vr_bloodRuns)
+@@ -1214,6 +1223,26 @@ void CG_VRB_AddDrops( void ) {
+ 	vrbLastUpdate = cg.time;
+ 	sec = dt * 0.001f;
+ 
++	// vr_bloodDebug 1: once a second, where the drops went (console)
++	{
++		static vmCvar_t vr_bloodDebug;
++		static qboolean reg;
++		if ( !reg ) {
++			trap_Cvar_Register( &vr_bloodDebug, "vr_bloodDebug", "0", 0 );
++			reg = qtrue;
++		}
++		trap_Cvar_Update( &vr_bloodDebug );
++		if ( vr_bloodDebug.integer && cg.time / 1000 != vrbDebugSecond ) {
++			int live = 0, k;
++			for ( k = 0; k < VRB_MAX; k++ ) {
++				live += vrbDrops[k].life != 0;
++			}
++			CG_Printf( "vr blood: %d drops in the air, %d landed on bodies, %d on the world this second\n", live, vrbOnBodies, vrbOnWorld );
++			vrbOnBodies = vrbOnWorld = 0;
++			vrbDebugSecond = cg.time / 1000;
++		}
++	}
++
+ 	// moved on (once a frame)
+ 	if ( sec > 0 ) {
+ 		vrbNumLive = 0;
+@@ -1250,6 +1279,7 @@ void CG_VRB_AddDrops( void ) {
+ 				}
+ 				if ( tr.fraction < 1.0f || tr.startsolid ) {
+ 					if ( ( d->mark || d->kind == VRB_MIST ) && !tr.startsolid ) {
++						vrbOnWorld++;
+ 						VRB_Mark( d, &tr );
+ 						VRW_Land( tr.endpos, tr.plane.normal, d->amount );
+ 					}
+diff --git a/code/cgame/cg_vrextras.c b/code/cgame/cg_vrextras.c
+index 7788117..ac26106 100644
+--- a/code/cgame/cg_vrextras.c
++++ b/code/cgame/cg_vrextras.c
+@@ -1957,6 +1957,7 @@ static void VRX_BloodLanded( int entityNum, int bone, const vec3_t point, const
+ // blood flying along dir landed on him at point (the world's), on the limb of bone
+ void CG_VRX_BloodOnBody( int entityNum, int bone, const vec3_t point, const vec3_t normal, const vec3_t dir, float amount ) {
+ 	VRX_BloodLanded( entityNum, bone, point, normal, dir, amount, 0 );
++	CG_VRGore_DropLanded( entityNum, point, normal, amount );
+ }
+ 
+ // his own blood on his clothes under a wound (cg_vrgore.c VRG_StreamMark): a streak down the
+@@ -2050,13 +2051,16 @@ static void VRX_SplatAdd( vrStained_t *st, int bone, const vec3_t local, const v
+ 	if ( !look ) {
+ 		look = graze >= 0.9f ? VRD_STREAK : VRD_DROPS;
+ 	}
++	// (vr_bloodRuns: as big as TTWVR's, a drop soaking out two to three times its size on cloth:
++	// at a centimetre or less, on a dark uniform, they couldn't be made out at all)
++	const float big = CG_VRB_RunsOn() ? 2.0f : 1.0f;
+ 	if ( look == VRD_STREAK ) {
+-		size = 0.25f + 0.35f * root;
+-		size = size > 0.7f ? 0.7f : size;
++		size = ( 0.25f + 0.35f * root ) * big;
++		size = size > 0.7f * big ? 0.7f * big : size;
+ 		stretch = 2.2f + 2.3f * graze + random();
+ 	} else {
+-		size = 0.06f + 1.25f * root;        // (the drop's own size, soaked out about twice that on cloth)
+-		size = size > 1.5f ? 1.5f : size;
++		size = ( 0.06f + 1.25f * root ) * big;        // (the drop's own size, soaked out about twice that on cloth)
++		size = size > 1.5f * big ? 1.5f * big : size;
+ 		sinA = 1.0f - graze * graze;
+ 		sinA = sinA < 0.18f ? 0.42f : sqrt( sinA );
+ 		stretch = 1.0f / sinA;
+diff --git a/code/cgame/cg_vrgore.c b/code/cgame/cg_vrgore.c
+index d9fa60c..7e25c4a 100644
+--- a/code/cgame/cg_vrgore.c
++++ b/code/cgame/cg_vrgore.c
+@@ -840,6 +840,44 @@ static qboolean VRG_Shot( int entityNum, const vec3_t point, const vec3_t dir, i
+ 	return qtrue;
+ }
+ 
++/*
++=================
++CG_VRGore_DropLanded
++
++vr_bloodRuns: a drop of blood that flew into someone (cg_vrblood.c) leaves its mark on him
++(cg_vrextras.c), and a big one runs on from there a little way, down his skin as he is now,
++the way TTWVR's does. point and normal: the world's.
++=================
++*/
++void CG_VRGore_DropLanded( int entityNum, const vec3_t point, const vec3_t normal, float amount ) {
++	vrgEnt_t *e;
++	vec3_t p, tip, n, rp, rtip, hint;
++
++	if ( amount < 0.2f || !VRG_On() || !VRG_Runs() || entityNum < 0 || entityNum >= MAX_GENTITIES ||
++		 ( cg.snap && entityNum == cg.snap->ps.clientNum ) ) {
++		return;
++	}
++	e = VRG_Ent( entityNum );
++	if ( !e || !e->numBones || cg.time - e->lastSeen > 500 || !VRG_Pose( e ) ) {
++		return;
++	}
++	if ( !e->body ) {
++		int model;
++		if ( Gore_BodiesInUse() >= 16 || ( model = VRG_Model( e->hModel, NULL ) ) <= 0 || !( e->body = Gore_NewBody( model ) ) ) {
++			return;     // (no room for one more: the mark alone)
++		}
++	}
++	VRG_ToModel( e, point, p, qfalse );
++	VectorNormalize2( normal, n );
++	VRG_ToModel( e, n, n, qtrue );
++	VectorAdd( p, n, tip );
++	if ( !Gore_PoseToRest( e->body, e->pose, p, rp ) || !Gore_PoseToRest( e->body, e->pose, tip, rtip ) ) {
++		return;
++	}
++	VectorSubtract( rtip, rp, hint );
++	Gore_Bleed( e->body, e->pose, rp, hint, 2.4f * sqrt( amount ), 3, (unsigned)cg.time * 31u + rand() );
++}
++
+ /*
+ =================
+ CG_VRGore_Knife
+diff --git a/code/gore/bloodruns.cpp b/code/gore/bloodruns.cpp
+index 4b7ff94..c7c4522 100644
+--- a/code/gore/bloodruns.cpp
++++ b/code/gore/bloodruns.cpp
+@@ -283,7 +283,7 @@ int Bleeder::AddWound( const Topology &t, const std::vector<V3> &pos, const std:
+ 	if ( tri < 0 || tri >= t.NumTris() ) {
+ 		return 0;
+ 	}
+-	const bool heavy = kind == WOUND_HEAVY, stab = kind == WOUND_STAB;
++	const bool heavy = kind == WOUND_HEAVY, stab = kind == WOUND_STAB, drop = kind == WOUND_DROP;
+ 	float scale = size / 2.4f;
+ 	scale = scale < 0.8f ? 0.8f : ( scale > 1.6f ? 1.6f : scale );
+ 
+@@ -293,6 +293,10 @@ int Bleeder::AddWound( const Topology &t, const std::vector<V3> &pos, const std:
+ 	if ( count < 1 ) {
+ 		count = 1;
+ 	}
++	if ( drop ) {
++		count = size > 2.0f ? 2 : 1;     // (a landed drop: a run or two of its own)
++		inTurn = count;
++	}
+ 	float first = 0.03f + Rand() * 0.1f, gap = 0.05f + Rand() * 0.1f;
+ 
+ 	int live = 0;
+@@ -309,6 +313,11 @@ int Bleeder::AddWound( const Topology &t, const std::vector<V3> &pos, const std:
+ 		r.width = ( 0.28f + Rand() * 0.17f ) * 1.5f * scale * s.unit;
+ 		r.seed = Rand() * 6.28f;
+ 		r.freq = 0.8f + Rand() * 2;
++		if ( drop ) {       // blood that landed on him: it runs a little way, and soaks in
++			r.life = 1.0f + Rand() * 2.5f;
++			r.width *= 0.7f;
++			r.delay = 0.05f + Rand() * 0.2f;
++		}
+ 		if ( stab ) {       // a cut: short, slow, thin
+ 			r.life = 1.5f + Rand() * 2.5f;
+ 			r.speed *= 0.6f;
+diff --git a/code/gore/bloodruns.h b/code/gore/bloodruns.h
+index 0c94f18..65b2689 100644
+--- a/code/gore/bloodruns.h
++++ b/code/gore/bloodruns.h
+@@ -88,7 +88,7 @@ struct Drip {
+ };
+ 
+ // enum for AddWound's kind
+-enum { WOUND_BULLET = 0, WOUND_HEAVY = 1, WOUND_STAB = 2 };
++enum { WOUND_BULLET = 0, WOUND_HEAVY = 1, WOUND_STAB = 2, WOUND_DROP = 3 };    // DROP: blood that landed on him
+ 
+ class Bleeder {
+ public:
+-- 
+2.43.0
+
