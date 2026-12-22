@@ -4620,6 +4620,68 @@ namespace RB::Bodies
 			return rim;
 		}
 
+		// the rim of a cap that is not skinned (Dismembering Framework's neck caps hang off the neck node as plain
+		// meshes): read from its own vertex data, the edges used by only one triangle, in world space
+		std::vector<V3> CapRimStatic(RE::BSTriShape* cap)
+		{
+			std::vector<V3> rim;
+			auto* rd = cap ? cap->GetGeometryRuntimeData().rendererData : nullptr;
+			if (!rd || !rd->rawVertexData || !rd->rawIndexData) {
+				Dbg("stump: the cap '{}' keeps no vertex data to read its edge from", cap ? cap->name.c_str() : "?");
+				return rim;
+			}
+			const auto& td = cap->GetTrishapeRuntimeData();
+			const std::uint32_t nv = td.vertexCount, nt = td.triangleCount;
+			auto vd = rd->vertexDesc;
+			const std::uint64_t desc = *reinterpret_cast<const std::uint64_t*>(&vd);
+			const std::uint32_t stride = std::uint32_t(desc & 0xF) * 4;
+			using VF = RE::BSGraphics::Vertex;
+			if (!nv || !nt || !stride || !vd.HasFlag(VF::VF_VERTEX)) return rim;
+			const auto oTd = vd.GetAttributeOffset(VF::VA_TEXCOORD0);
+			const bool full = vd.HasFlag(VF::VF_FULLPREC) || (vd.HasFlag(VF::VF_UV) && oTd >= 16);
+			std::vector<V3> pos(nv);
+			for (std::uint32_t v = 0; v < nv; ++v) {
+				const std::uint8_t* q = rd->rawVertexData + std::size_t(v) * stride;
+				if (full) { const float* f = reinterpret_cast<const float*>(q); pos[v] = { f[0], f[1], f[2] }; }
+				else { const std::uint16_t* h = reinterpret_cast<const std::uint16_t*>(q); pos[v] = { Half(h[0]), Half(h[1]), Half(h[2]) }; }
+			}
+			// weld by position (split UVs leave twin vertices on the same spot), then count each edge's triangles
+			std::unordered_map<std::uint64_t, std::uint32_t> weldOf;
+			std::vector<std::uint32_t> weld(nv);
+			for (std::uint32_t v = 0; v < nv; ++v) {
+				const auto qx = std::int64_t(std::lround(pos[v].x * 100.f)) & 0x1FFFFF, qy = std::int64_t(std::lround(pos[v].y * 100.f)) & 0x1FFFFF,
+						   qz = std::int64_t(std::lround(pos[v].z * 100.f)) & 0x1FFFFF;
+				const std::uint64_t key = std::uint64_t(qx) | (std::uint64_t(qy) << 21) | (std::uint64_t(qz) << 42);
+				weld[v] = weldOf.emplace(key, v).first->second;
+			}
+			std::unordered_map<std::uint64_t, std::uint32_t> edges;   // edge -> how many triangles use it
+			std::unordered_map<std::uint64_t, std::array<std::uint32_t, 2>> ends;
+			for (std::uint32_t t = 0; t < nt; ++t)
+				for (int e = 0; e < 3; ++e) {
+					const std::uint32_t a = rd->rawIndexData[t * 3 + e], b2 = rd->rawIndexData[t * 3 + (e + 1) % 3];
+					if (a >= nv || b2 >= nv) return rim;
+					const std::uint32_t wa = weld[a], wb = weld[b2];
+					if (wa == wb) continue;
+					const std::uint64_t key = (std::uint64_t(std::min(wa, wb)) << 32) | std::max(wa, wb);
+					++edges[key];
+					ends[key] = { a, b2 };
+				}
+			const RE::NiTransform& W = cap->world;
+			for (auto& [key, c] : edges)
+				if (c == 1) {
+					const auto& ab = ends[key];
+					rim.push_back(P3(W * N3(pos[ab[0]])));
+					rim.push_back(P3(W * N3(pos[ab[1]])));
+				}
+			if (rim.size() > 96) {
+				std::vector<V3> thin;
+				const std::size_t st = rim.size() / 96 + 1;
+				for (std::size_t i = 0; i < rim.size(); i += st) thin.push_back(rim[i]);
+				rim.swap(thin);
+			}
+			return rim;
+		}
+
 		// the blood ring at the cap's rim: every triangle of a skin or clothes piece that touches the rim is soaked,
 		// and runs leave from round it (down the neck onto the chest, or down the limb)
 		int RingAtRim(Body& b, const std::vector<V3>& rim, const V3& capC, float capR, const V3& out, float tol)
@@ -4695,7 +4757,7 @@ namespace RB::Bodies
 					if (cb && Pose(*cb)) {
 						const int n = RingOnCap(*cb, bodyOut);
 						Dbg("stump: neck - blood ring on the cut face of the body's cap '{}' ({} rim triangles)", cap->name.c_str(), n);
-						if (n) return;
+						// (and on round the cap's edge on the skin and clothes, below)
 					} else Dbg("stump: neck - the body's cap '{}' cannot carry blood (not skinned)", cap->name.c_str());
 				} else Dbg("stump: neck - no cap on the body's side of the cut");
 			}
@@ -4703,7 +4765,9 @@ namespace RB::Bodies
 			if (neck) { at = bodyAt; out = bodyOut; }   // everything below works on the body's side
 			// 2) the cut itself: the ring goes where the dismemberment mod's cap meets the skin
 			if (auto* cap = FindCap(root, at, 24.f, headAway ? &headAt : nullptr)) {
-				const std::vector<V3> rim = CapRim(cap);
+				std::vector<V3> rim = CapRim(cap);
+				if (rim.empty()) rim = CapRimStatic(cap);
+				Dbg("stump: cap '{}' ({}), {} points on its edge", cap->name.c_str(), cap->GetGeometryRuntimeData().skinInstance ? "skinned" : "not skinned", rim.size());
 				const V3 capC = P3(cap->worldBound.center);
 				const float capR = cap->worldBound.radius;
 				int painted = 0;
@@ -4724,11 +4788,9 @@ namespace RB::Bodies
 					if (!rim.empty()) {
 						n = RingAtRim(*b, rim, capC, capR, out, 2.5f);
 						if (!n) n = RingAtRim(*b, rim, capC, capR, out, 4.f);
-					} else {
-						// a cap we cannot read: its edge is about its own size from its middle
-						std::vector<V3> one{ capC };
-						n = RingAtRim(*b, one, capC, capR, out, capR + 1.5f);
 					}
+					// (a cap whose edge cannot be read gets no guessed ring: a ball round its middle soaked the
+					// collar and the back of the neck instead of the cut)
 					if (n) Dbg("stump: blood ring where the cap '{}' meets '{}' ({} triangles)", cap->name.c_str(), t->name.c_str(), n);
 					painted += n;
 					return RE::BSVisit::BSVisitControl::kContinue;
