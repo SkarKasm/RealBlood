@@ -59,6 +59,8 @@ namespace RB::Bodies
 			float         dropR = 0.22f, dropG = 0.015f, dropB = 0.012f;
 			float         dropBrightness = 1.0f;  // multiplies the drop colour
 			float         dropBudgetMs = 3.0f;    // most time a frame spends moving drops; the rest wait for the next frame
+			bool          moveStuckArrows = true; // move each stuck arrow so it goes in where it really struck (where its wound is)
+			float         maxArrowMove = 40.f;    // farther than this, something is off: the arrow is left where the game put it
 			bool          woundDepth = true;      // cuts and punctures get depth (their own normal map)
 			bool          flipGreen = false;      // normal map green channel convention
 			float         woundUnits = 14.0f;     // how deep a fully deep wound looks (game units, ~20 cm)
@@ -110,6 +112,8 @@ namespace RB::Bodies
 					else if (k == "fDropGreen") s.dropG = std::stof(v);
 					else if (k == "fDropBlue") s.dropB = std::stof(v);
 					else if (k == "fDropBudgetMs") s.dropBudgetMs = std::stof(v);
+					else if (k == "bMoveStuckArrows") s.moveStuckArrows = std::stoi(v) != 0;
+					else if (k == "fMaxArrowMove") s.maxArrowMove = std::stof(v);
 					else if (k == "bWoundDepth") s.woundDepth = std::stoi(v) != 0;
 					else if (k == "bFlipNormalGreen") s.flipGreen = std::stoi(v) != 0;
 					else if (k == "fWoundDepthUnits") s.woundUnits = std::stof(v);
@@ -3168,6 +3172,7 @@ namespace RB::Bodies
 			float               t0 = 0.f;      // when the hit happened
 			bool                hasPos = false; // arrows: where the projectile was when it hit
 			bool                counted = false; // arrows: already checked against repeat hit events
+			RE::FormID          arrow = 0;       // arrows: the arrow's own reference, when known
 			V3                  pos{}, vel{};
 		};
 		std::vector<LateHit> g_lateHits;
@@ -3239,14 +3244,14 @@ namespace RB::Bodies
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
 		};
-		bool TakeArrowImpact(RE::Actor* a_victim, V3& a_at, V3& a_vel, RE::ObjectRefHandle& a_shooter)
+		bool TakeArrowImpact(RE::Actor* a_victim, V3& a_at, V3& a_vel, RE::ObjectRefHandle& a_shooter, RE::FormID& a_arrow)
 		{
 			std::scoped_lock l(g_impactLock);
 			for (auto it = g_arrowImpacts.rbegin(); it != g_arrowImpacts.rend(); ++it) {
 				if (g_time - it->t > 1.0f) break;
 				auto r = it->target.get();
 				if (r.get() == a_victim) {
-					a_at = it->at; a_vel = it->vel; a_shooter = it->shooter;
+					a_at = it->at; a_vel = it->vel; a_shooter = it->shooter; a_arrow = it->arrow;
 					g_arrowImpacts.erase(std::next(it).base());
 					return true;
 				}
@@ -3809,8 +3814,72 @@ namespace RB::Bodies
 			Dbg("punch: stage {} bruise on '{}' ({:.0f}% health)", stage, head->name.c_str(), pct);
 		}
 
+		// ---- stuck arrows: the game attaches the arrow model to the body at a rough spot (its collision shapes,
+		// not the skin), so the arrow and its hole did not line up. Once the arrow is hanging off the body, it is
+		// shifted (along the body, its own angle kept) so the point where it enters the body is the hole.
+		struct ArrowFix { RE::FormID arrow; RE::ObjectRefHandle victim; RE::BSTriShape* geom; std::int32_t tri; V3 bc, dir; float t0; };
+		std::vector<ArrowFix> g_arrowFixes;
+		bool UnderNode(RE::NiAVObject* a_obj, RE::NiAVObject* a_root)
+		{
+			for (auto* o = a_obj; o; o = o->parent)
+				if (o == a_root) return true;
+			return false;
+		}
+		void StepArrowFixes()
+		{
+			if (g_arrowFixes.empty()) return;
+			std::vector<ArrowFix> keep;
+			for (auto& f : g_arrowFixes) {
+				if (g_time - f.t0 > 1.5f || g_time < f.t0) { Dbg("arrow {:08X}: never seen stuck in the body - left where the game put it", f.arrow); continue; }
+				auto vref = f.victim.get();
+				auto* victim = vref ? vref->As<RE::Actor>() : nullptr;
+				auto* vroot = victim ? victim->Get3D(false) : nullptr;
+				auto* ref = RE::TESForm::LookupByID<RE::TESObjectREFR>(f.arrow);
+				auto* pr = ref ? ref->As<RE::ArrowProjectile>() : nullptr;
+				if (!vroot || !pr) { Dbg("arrow {:08X}: gone before it could be moved", f.arrow); continue; }
+				auto* node = pr->Get3D();
+				if (!node || !node->parent || !UnderNode(node, vroot)) { keep.push_back(f); continue; }   // not hanging off them yet
+				auto bit = g_bodies.find(f.geom);
+				if (bit == g_bodies.end() || !PoseOnce(*bit->second)) { Dbg("arrow {:08X}: its wound's body piece is gone", f.arrow); continue; }
+				const V3 hole = bit->second->mesh.Point(f.tri, f.bc);
+				// the arrow's own axis: the one of its model's axes that lies along its flight
+				const auto& R = node->world.rotate;
+				int bestC = -1;
+				float bestD = 0.7f;
+				V3 axis{};
+				for (int c = 0; c < 3; ++c) {
+					const V3 col{ R.entry[0][c], R.entry[1][c], R.entry[2][c] };
+					const float l = len(col);
+					if (l < 1e-4f) continue;
+					const float d = dot(col * (1.f / l), f.dir);
+					if (std::fabs(d) > bestD) { bestD = std::fabs(d); bestC = c; axis = col * ((d < 0.f ? -1.f : 1.f) / l); }
+				}
+				if (bestC < 0) { Dbg("arrow {:08X}: its model does not lie along its flight - left as it is", f.arrow); continue; }
+				// where the game has it going in: along its axis, the first place it meets the body
+				const V3 p0 = P3(node->world.translate);
+				V3 entry{};
+				float gapE = 99.f;
+				if (!AlongRay(victim, p0, axis, -60.f, 60.f, 1.f, entry, gapE) || gapE > 4.f) {
+					Dbg("arrow {:08X}: could not find where it goes into the body ({:.1f}) - left as it is", f.arrow, gapE);
+					continue;
+				}
+				const V3 delta = hole - entry;
+				const float dl = len(delta);
+				if (dl < 0.5f) { Dbg("arrow {:08X}: already in its hole", f.arrow); continue; }
+				if (dl > s.maxArrowMove) { Dbg("arrow {:08X}: {:.0f} units from its hole - too far, left as it is", f.arrow, dl); continue; }
+				const RE::NiPoint3 want = node->world.translate + N3(delta);
+				node->local.translate = node->parent->world.Invert() * want;
+				RE::NiUpdateData ud{};
+				node->Update(ud);
+				Dbg("arrow {:08X}: moved {:.1f} units into its hole (on '{}', under '{}')", f.arrow, dl, f.geom->name.c_str(),
+					node->parent->name.c_str() ? node->parent->name.c_str() : "?");
+			}
+			g_arrowFixes.swap(keep);
+		}
+
 		void ProcessHits()
 		{
+			StepArrowFixes();
 			std::vector<BladeHit> hits;
 			{
 				std::scoped_lock l(g_bladeLock);
@@ -3845,7 +3914,7 @@ namespace RB::Bodies
 					g_recentArrowHits.push_back({ lh.target, lh.t0 });
 				}
 				RE::ObjectRefHandle impactShooter;
-				if (lh.ranged && !lh.hasPos && TakeArrowImpact(victim, lh.pos, lh.vel, impactShooter)) {
+				if (lh.ranged && !lh.hasPos && TakeArrowImpact(victim, lh.pos, lh.vel, impactShooter, lh.arrow)) {
 					lh.hasPos = true;
 					// the hit event can come without its cause (or with the wrong one): the arrow's own shooter
 					if (!attacker) {
@@ -3903,7 +3972,7 @@ namespace RB::Bodies
 									chosen = self;
 								}
 						}
-						if (chosen) { std::scoped_lock il(g_impactLock); MarkArrowLocked(chosen); }
+						if (chosen) { std::scoped_lock il(g_impactLock); MarkArrowLocked(chosen); lh.arrow = chosen; }
 					}
 				}
 				if (lh.ranged) {
@@ -3947,6 +4016,9 @@ namespace RB::Bodies
 							Rng rr; rr.s = std::uint32_t(g_frame * 2246822519u) | 1u;
 							PaintCrater(*it->second, lw->second.tri, lw->second.bc, 0.9f + rr() * 0.4f);
 							Dbg("arrow hole on '{}'", lw->second.geom->name.c_str());
+							// the game sticks the arrow model in at a rough spot: move it to the hole
+							if (s.moveStuckArrows && lh.arrow && len(lh.vel) > 10.f && g_arrowFixes.size() < 32)
+								g_arrowFixes.push_back({ lh.arrow, lh.target, lw->second.geom, lw->second.tri, lw->second.bc, norm(lh.vel), g_time });
 						}
 					}
 					continue;
