@@ -7,6 +7,7 @@
 #include <SKSE/SKSE.h>
 #include "Bodies.h"
 #include "WoundShader.h"
+#include <spdlog/async.h>
 #include <spdlog/sinks/basic_file_sink.h>
 
 #include <atomic>
@@ -177,8 +178,11 @@ namespace RB
         auto dir = SKSE::log::log_directory();
         if (!dir) return;
         auto path = *dir / "RealBlood.log";
-        auto log = std::make_shared<spdlog::logger>("RealBlood",
-            std::make_shared<spdlog::sinks::basic_file_sink_mt>(path.string(), true));
+        // written by a thread of its own: a disk that takes its time (one write took 1.4 s) must not hold the game.
+        // The thread is never ended on purpose: joining it while the game unloads the DLL can hang the exit
+        static auto* pool = new std::shared_ptr<spdlog::details::thread_pool>(std::make_shared<spdlog::details::thread_pool>(8192, 1));
+        auto log = std::make_shared<spdlog::async_logger>("Global"s,
+            std::make_shared<spdlog::sinks::basic_file_sink_mt>(path.string(), true), *pool, spdlog::async_overflow_policy::overrun_oldest);
         log->set_level(spdlog::level::info);
         log->flush_on(spdlog::level::info);
         spdlog::set_default_logger(std::move(log));
@@ -198,7 +202,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
     SKSE::Init(a_skse);
     RB::SetupLog();
     RB::WoundShader::InstallEarly();
-    SKSE::log::info("Real Blood 0.9.27 loading");
+    SKSE::log::info("Real Blood 0.9.28 loading");
     RB::InstallHooks();
     SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
         if (a_msg->type == SKSE::MessagingInterface::kDataLoaded) { RB::OnDataLoaded(); RB::Bodies::InstallHitSources(); }

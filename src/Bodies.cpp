@@ -1771,8 +1771,6 @@ namespace RB::Bodies
 				auto& wd = w->GetDynamicTrishapeRuntimeData();
 				if (wd.dynamicData && wd.dataSize == a.dataSize) std::memcpy(wd.dynamicData, a.dynamicData, a.dataSize);
 			}
-			static int n = 0;
-			if ((n++ % 300) == 0) Dbg("  face sync: head frameCount {} copy frameCount {}", a.frameCount, d.frameCount);
 		}
 
 		void DumpSheet(Body& b)
