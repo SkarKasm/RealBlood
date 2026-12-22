@@ -4528,10 +4528,123 @@ namespace RB::Bodies
 			return int(rim.size());
 		}
 
+		// the dismemberment mod's cap over the cut (the flesh-coloured end of the neck or limb), nearest the stump
+		RE::BSTriShape* FindCap(RE::NiAVObject* root, const V3& at, float reach)
+		{
+			RE::BSTriShape* best = nullptr;
+			float bd = reach;
+			RE::BSVisit::TraverseScenegraphGeometries(root, [&](RE::BSGeometry* g) {
+				auto* t = g ? g->AsTriShape() : nullptr;
+				if (!t || !IsGorePiece(t)) return RE::BSVisit::BSVisitControl::kContinue;
+				for (RE::NiAVObject* o = t; o; o = o->parent)
+					if (o->GetFlags().any(RE::NiAVObject::Flag::kHidden) || o->GetAppCulled()) return RE::BSVisit::BSVisitControl::kContinue;
+				const float d = len(P3(t->worldBound.center) - at);
+				if (d < bd) { bd = d; best = t; }
+				return RE::BSVisit::BSVisitControl::kContinue;
+			});
+			return best;
+		}
+
+		// the rim of the cap: its open edge (where it meets the skin), world points
+		std::vector<V3> CapRim(RE::BSTriShape* cap)
+		{
+			std::vector<V3> rim;
+			Body* cb = cap && cap->GetGeometryRuntimeData().skinInstance ? GetBody(cap) : nullptr;
+			if (!cb || !Pose(*cb) || cb->mesh.adj.size() < cb->mesh.TriCount()) return rim;
+			for (std::uint32_t k = 0; k < cb->mesh.TriCount(); ++k)
+				for (int e = 0; e < 3; ++e)
+					if (cb->mesh.adj[k][e] < 0) {
+						rim.push_back(cb->mesh.pos[cb->mesh.idx[k * 3 + e]]);
+						rim.push_back(cb->mesh.pos[cb->mesh.idx[k * 3 + (e + 1) % 3]]);
+					}
+			if (rim.size() > 96) {
+				std::vector<V3> thin;
+				const std::size_t st = rim.size() / 96 + 1;
+				for (std::size_t i = 0; i < rim.size(); i += st) thin.push_back(rim[i]);
+				rim.swap(thin);
+			}
+			return rim;
+		}
+
+		// the blood ring at the cap's rim: every triangle of a skin or clothes piece that touches the rim is soaked,
+		// and runs leave from round it (down the neck onto the chest, or down the limb)
+		int RingAtRim(Body& b, const std::vector<V3>& rim, const V3& capC, float capR, const V3& out, float tol)
+		{
+			const V3 ctr{ 1.f / 3, 1.f / 3, 1.f / 3 };
+			std::vector<std::int32_t> ring;
+			for (std::uint32_t k = 0; k < b.mesh.TriCount() && ring.size() < 400; ++k) {
+				const V3& p0 = b.mesh.pos[b.mesh.idx[k * 3]];
+				const V3& p1 = b.mesh.pos[b.mesh.idx[k * 3 + 1]];
+				const V3& p2 = b.mesh.pos[b.mesh.idx[k * 3 + 2]];
+				if (len(p0 - capC) > capR + tol + 4.f) continue;
+				if (len(cross(p1 - p0, p2 - p0)) < 0.02f) continue;   // collapsed with the lost part
+				float nearD2 = 1e30f;
+				for (auto& r : rim) {
+					float d2;
+					ClosestBary(r, p0, p1, p2, d2);
+					nearD2 = std::min(nearD2, d2);
+				}
+				if (nearD2 < tol * tol) ring.push_back(std::int32_t(k));
+			}
+			if (ring.empty()) return 0;
+			const std::size_t stride = std::max<std::size_t>(1, ring.size() / 120);
+			for (std::size_t i = 0; i < ring.size(); i += stride) {
+				const V3 jit{ (b.rng() - 0.5f) * 14.f, (b.rng() - 0.5f) * 14.f, -10.f };
+				PaintSplat(b, ring[i], ctr, out * -25.f + jit, 1.6f + b.rng() * 0.8f);
+			}
+			const std::size_t nw = std::min<std::size_t>(5, ring.size());
+			for (std::size_t i = 0; i < nw; ++i) {
+				const std::int32_t t = ring[(i * ring.size()) / nw];
+				b.wounds.push_back(MakeWound(t, ctr, 2.6f, true, b.rng));
+				// long runs: down the neck and onto the chest (they carry on over the clothes and the next piece)
+				for (auto& r : b.wounds.back().runs) { r.lifetime *= 1.6f; r.speed *= 1.2f; }
+				b.emits.emplace_back(b.wounds.back().runs.size());
+				b.woundTime.push_back(b.clock);
+			}
+			b.wantSheet = true;
+			b.idle = 0.f;
+			return int(ring.size());
+		}
+
 		void SoakStump(RE::Actor* a, const V3& at, const V3& out)
 		{
 			auto* root = a ? a->Get3D(false) : nullptr;
 			if (!root) return;
+			// 1) the cut itself: the ring goes where the dismemberment mod's cap meets the skin
+			if (auto* cap = FindCap(root, at, 24.f)) {
+				const std::vector<V3> rim = CapRim(cap);
+				const V3 capC = P3(cap->worldBound.center);
+				const float capR = cap->worldBound.radius;
+				int painted = 0;
+				RE::BSVisit::TraverseScenegraphGeometries(root, [&](RE::BSGeometry* g) {
+					auto* t = g ? g->AsTriShape() : nullptr;
+					if (!t || t == cap || !t->GetGeometryRuntimeData().skinInstance || IsGorePiece(t)) return RE::BSVisit::BSVisitControl::kContinue;
+					const std::string_view nm = t->name.c_str() ? t->name.c_str() : "";
+					if (nm == "RealBlood Sheet" || nm == "RealBlood Wound" || nm.find("[Ovl") != std::string_view::npos || nm.find("[SOvl") != std::string_view::npos)
+						return RE::BSVisit::BSVisitControl::kContinue;
+					for (RE::NiAVObject* o = t; o; o = o->parent)
+						if (o->GetFlags().any(RE::NiAVObject::Flag::kHidden) || o->GetAppCulled()) return RE::BSVisit::BSVisitControl::kContinue;
+					const int feat = FeatureOf(t);
+					if (feat == 6 || feat == 16 || feat < 0) return RE::BSVisit::BSVisitControl::kContinue;
+					if (len(P3(t->worldBound.center) - capC) > t->worldBound.radius + capR + 4.f) return RE::BSVisit::BSVisitControl::kContinue;
+					Body* b = GetBody(t);
+					if (!b || !PoseOnce(*b)) return RE::BSVisit::BSVisitControl::kContinue;
+					int n = 0;
+					if (!rim.empty()) {
+						n = RingAtRim(*b, rim, capC, capR, out, 2.5f);
+						if (!n) n = RingAtRim(*b, rim, capC, capR, out, 4.f);
+					} else {
+						// a cap we cannot read: its edge is about its own size from its middle
+						std::vector<V3> one{ capC };
+						n = RingAtRim(*b, one, capC, capR, out, capR + 1.5f);
+					}
+					if (n) Dbg("stump: blood ring where the cap '{}' meets '{}' ({} triangles)", cap->name.c_str(), t->name.c_str(), n);
+					painted += n;
+					return RE::BSVisit::BSVisitControl::kContinue;
+				});
+				if (painted) return;
+				Dbg("stump: nothing touches the cap '{}' ({} rim points) - ringing the stump instead", cap->name.c_str(), rim.size());
+			}
 			struct Hit { Body* b; std::int32_t t; V3 bc; float d2; };
 			std::vector<Hit> hits;
 			// the neck once the head is gone sits a little below the head joint: a wider reach there
