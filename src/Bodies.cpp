@@ -64,6 +64,7 @@ namespace RB::Bodies
 			std::uint32_t runBeadsPerWound = 4;
 			float         runBeadScale = 0.5f;    // bead size against a flying drop
 			float         stumpBudgetMs = 2.5f;   // most time a frame spends on a dismemberment's blood (the rest waits a frame)
+			float         paintBudgetMs = 1.5f;   // most time a frame spends painting splats into blood layers (the rest wait a frame)
 			std::uint32_t sheetsPerFrame = 1;     // new blood layers laid per frame (each makes three textures)
 			float         cutJoin = 12.f;         // a cut this close to the last one on the same person (within 0.5 s) is the same slash
 			bool          moveStuckArrows = true; // move each stuck arrow so it goes in where it really struck (where its wound is)
@@ -125,6 +126,7 @@ namespace RB::Bodies
 					else if (k == "fRunBeadScale") s.runBeadScale = std::stof(v);
 					else if (k == "fCutJoinUnits") s.cutJoin = std::stof(v);
 					else if (k == "fStumpBudgetMs") s.stumpBudgetMs = std::stof(v);
+					else if (k == "fPaintBudgetMs") s.paintBudgetMs = std::stof(v);
 					else if (k == "uSheetsPerFrame") s.sheetsPerFrame = std::max<std::uint32_t>(1, std::stoul(v));
 					else if (k == "bMoveStuckArrows") s.moveStuckArrows = std::stoi(v) != 0;
 					else if (k == "fMaxArrowMove") s.maxArrowMove = std::stof(v);
@@ -2103,10 +2105,20 @@ namespace RB::Bodies
 		}
 		std::vector<Drop> g_drops;
 
+		// A splat is queued and painted in the frame loop, a few milliseconds a frame for all bodies: a stump's ring
+		// is a few hundred splats, and a splat on a small gore piece whose texture is stretched far covers a large
+		// part of its blood layer, so painting them at once stalled the game for a tenth of a second or more.
 		void PaintSplat(Body& b, std::int32_t tri, const V3& bc, const V3& vel, float r)
 		{
+			if (tri < 0) return;
+			if (b.pendingSplats.size() < 4000) b.pendingSplats.push_back({ tri, bc, vel, r });
+			if (!b.sheet) b.wantSheet = true;
+		}
+
+		void PaintSplatNow(Body& b, std::int32_t tri, const V3& bc, const V3& vel, float r)
+		{
 			auto* sh = b.sheet.get();
-			if (!sh) { b.pendingSplats.push_back({ tri, bc, vel, r }); b.wantSheet = true; return; }
+			if (!sh || tri < 0 || std::size_t(tri) * 3 + 2 >= b.mesh.idx.size()) return;
 			const auto i0 = b.mesh.idx[tri * 3], i1 = b.mesh.idx[tri * 3 + 1], i2 = b.mesh.idx[tri * 3 + 2];
 			// world <-> uv on this triangle (posed)
 			const V3 e1 = b.mesh.pos[i1] - b.mesh.pos[i0], e2 = b.mesh.pos[i2] - b.mesh.pos[i0];
@@ -2142,13 +2154,18 @@ namespace RB::Bodies
 				const int y0 = std::max(0, int(cy - ey)), y1 = std::min(kSheetN - 1, int(cy + ey));
 				if ((x1 - x0) * (y1 - y0) > 120000) return;
 				const float px = std::sqrt(ax * ax + ay * ay) + 1e-3f;
+				const float sharp = std::max(2.f, std::min(px, 8.f));
+				const float solid = 1.f - 1.f / sharp;   // nearer than this the pixel is full blood whatever the noise
 				for (int y = y0; y <= y1; ++y)
 					for (int x = x0; x <= x1; ++x) {
 						const float qx = x + 0.5f - cx, qy = y + 0.5f - cy;
 						const float lu = (qx * by - qy * bx) / dd, lv = (ax * qy - ay * qx) / dd;
+						const float d0 = std::sqrt(lu * lu + lv * lv);
+						// (the noise scales d0 by 0.725 to 1.275: outside or deep inside it changes nothing)
+						if (d0 * 0.725f >= 1.f) continue;
 						// a ragged rim, not a perfect disc
-						const float d = std::sqrt(lu * lu + lv * lv) * (1.f + (VNoise(x / 2.2f + 3.f, y / 2.2f) - 0.5f) * 0.55f);
-						const float a = std::clamp((1.f - d) * std::max(2.f, std::min(px, 8.f)), 0.f, 1.f);
+						const float d = d0 * 1.275f <= solid ? d0 : d0 * (1.f + (VNoise(x / 2.2f + 3.f, y / 2.2f) - 0.5f) * 0.55f);
+						const float a = std::clamp((1.f - d) * sharp, 0.f, 1.f);
 						if (a <= 0.f) continue;
 						auto* q = &sh->rgba[(std::size_t(y) * kSheetN + x) * 4];
 						q[0] = std::uint8_t(q[0] + (kBloodR - q[0]) * a);
@@ -4888,13 +4905,18 @@ namespace RB::Bodies
 				const V3& p2 = b.mesh.pos[b.mesh.idx[k * 3 + 2]];
 				if (len(p0 - capC) > capR + tol + 4.f) continue;
 				if (len(cross(p1 - p0, p2 - p0)) < 0.02f) continue;   // collapsed with the lost part
-				float nearD2 = 1e30f;
+				// (a rim point farther than tol from every point of the triangle's bounding sphere is skipped)
+				const V3 tc = (p0 + p1 + p2) * (1.f / 3.f);
+				const float tr = std::max({ len(p0 - tc), len(p1 - tc), len(p2 - tc) }) + tol;
+				bool near1 = false;
 				for (auto& r : rim) {
+					const V3 dv = r - tc;
+					if (dot(dv, dv) > tr * tr) continue;
 					float d2;
 					ClosestBary(r, p0, p1, p2, d2);
-					nearD2 = std::min(nearD2, d2);
+					if (d2 < tol * tol) { near1 = true; break; }
 				}
-				if (nearD2 < tol * tol) ring.push_back(std::int32_t(k));
+				if (near1) ring.push_back(std::int32_t(k));
 			}
 			if (ring.empty()) return 0;
 			const std::size_t stride = std::max<std::size_t>(1, ring.size() / 120);
@@ -4939,9 +4961,15 @@ namespace RB::Bodies
 		void StepStumpRetries()
 		{
 			if (g_stumpRetries.empty()) return;
+			using Clock = std::chrono::steady_clock;
+			const auto t0 = Clock::now();
+			int tried = 0;
 			std::vector<StumpRetry> keep;
 			for (auto& r : g_stumpRetries) {
 				if (r.next > g_time) { keep.push_back(r); continue; }
+				// (reading a piece takes a few milliseconds: past the budget the rest wait for the next frame)
+				if (tried && std::chrono::duration<double, std::milli>(Clock::now() - t0).count() > s.stumpBudgetMs) { keep.push_back(r); continue; }
+				++tried;
 				auto aref = r.actor.get();
 				auto* t = r.piece.get();
 				bool shown = aref && t && t->parent;
@@ -4958,6 +4986,8 @@ namespace RB::Bodies
 				else Dbg("stump: stump piece '{}' could not be read after several tries ({}) - no blood on it", t->name.c_str(), sb ? "its bones are not there" : g_getBodyWhy);
 			}
 			g_stumpRetries.swap(keep);
+			const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+			if (ms > 2.0) spdlog::info("perf: stump retries {:.2f} ms this frame ({} pieces tried, {} waiting)", ms, tried, g_stumpRetries.size());
 		}
 
 		void SoakStump(RE::Actor* a, const V3& a_at, const V3& a_out)
@@ -5608,6 +5638,7 @@ namespace RB::Bodies
 		ProcessStumpBleeds();
 		g_prof.Mark("dismember");
 		std::uint32_t sheetsThisFrame = 0;
+		double        paintSpent = 0.0;   // ms spent painting queued splats this frame, all bodies
 		for (auto it = g_bodies.begin(); it != g_bodies.end();) {
 			Body& b = *it->second;
 			b.clock += a_dt;
@@ -5622,11 +5653,17 @@ namespace RB::Bodies
 				if (sms > 2.0) spdlog::info("perf: blood layer for '{}' took {:.1f} ms", b.geom->name.c_str(), sms);
 				if (b.sheetFailed) Dbg("sheet: none for '{}' - using decals", b.geom->name.c_str());
 			}
-			if (b.sheet && !b.pendingSplats.empty()) {
-				auto ps = std::move(b.pendingSplats);
-				b.pendingSplats.clear();
-				if (Pose(b))
-					for (auto& sp : ps) PaintSplat(b, sp.tri, sp.bc, sp.vel, sp.r);
+			g_prof.Mark("new layers");
+			if (attached && b.sheet && !b.pendingSplats.empty() && paintSpent < s.paintBudgetMs && Pose(b)) {
+				const auto tp0 = std::chrono::steady_clock::now();
+				std::size_t done = 0;
+				while (done < b.pendingSplats.size()) {
+					const auto& sp = b.pendingSplats[done++];
+					PaintSplatNow(b, sp.tri, sp.bc, sp.vel, sp.r);
+					if (paintSpent + std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count() > s.paintBudgetMs) break;
+				}
+				paintSpent += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+				b.pendingSplats.erase(b.pendingSplats.begin(), b.pendingSplats.begin() + std::ptrdiff_t(done));
 			}
 			if (b.sheet && !b.pendingCraters.empty()) {
 				auto pc = std::move(b.pendingCraters);
@@ -5641,6 +5678,7 @@ namespace RB::Bodies
 				for (auto& m : b.pending) PaintStroke(b, m.a, m.b, m.w, m.w, m.cut);
 				b.pending.clear();
 			}
+			g_prof.Mark("splats");
 			bool anyAlive = false;
 			for (auto& w : b.wounds) for (auto& r : w.runs) anyAlive |= r.alive;
 			// (runs are painted into the blood layer, so a pose a few times a second is all they need; bodies take
@@ -5691,10 +5729,13 @@ namespace RB::Bodies
 		DoMirrors();
 		g_prof.Mark("hops+mirrors");
 		StepDrops(a_dt);
-		UpdateCapRings();
-		StepStumpRetries();
-		StepStumpJobs();
 		g_prof.Mark("drops");
+		UpdateCapRings();
+		g_prof.Mark("cap rings");
+		StepStumpRetries();
+		g_prof.Mark("stump retries");
+		StepStumpJobs();
+		g_prof.Mark("stump work");
 		++g_frame;
 	}
 }

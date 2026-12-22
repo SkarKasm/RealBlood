@@ -172,23 +172,32 @@ namespace RB::Runs
 	{
 		const auto nt = TriCount();
 		adj.assign(nt, { -1, -1, -1 });
-		std::map<std::pair<std::uint32_t, std::uint32_t>, std::vector<std::pair<std::int32_t, int>>> edges;
+		// every edge as (welded ends, triangle*3+edge), sorted: the triangles sharing an edge end up side by side
+		// (one sort instead of a map of lists; same neighbours, a big body read in a fraction of the time)
+		struct E { std::uint64_t key; std::uint32_t te; };
+		std::vector<E> edges;
+		edges.reserve(std::size_t(nt) * 3);
 		for (std::uint32_t t = 0; t < nt; ++t)
 			for (int e = 0; e < 3; ++e) {
 				auto a = weld[idx[t * 3 + e]], b = weld[idx[t * 3 + (e + 1) % 3]];
 				if (a > b)
 					std::swap(a, b);
-				edges[{ a, b }].push_back({ std::int32_t(t), e });
+				edges.push_back({ (std::uint64_t(a) << 32) | b, t * 3 + std::uint32_t(e) });
 			}
-		for (auto& [k, list] : edges) {
-			if (list.size() < 2)
-				continue;
-			for (auto& [t, e] : list)
-				for (auto& [t2, e2] : list)
-					if (t2 != t) {
-						adj[t][e] = t2;
-						break;
-					}
+		std::sort(edges.begin(), edges.end(), [](const E& x, const E& y) { return x.key != y.key ? x.key < y.key : x.te < y.te; });
+		for (std::size_t i = 0; i < edges.size();) {
+			std::size_t j = i;
+			while (j < edges.size() && edges[j].key == edges[i].key) ++j;
+			if (j - i >= 2)
+				for (std::size_t m = i; m < j; ++m) {
+					const std::uint32_t t = edges[m].te / 3;
+					for (std::size_t q = i; q < j; ++q)
+						if (edges[q].te / 3 != t) {
+							adj[t][edges[m].te % 3] = std::int32_t(edges[q].te / 3);
+							break;
+						}
+				}
+			i = j;
 		}
 	}
 
