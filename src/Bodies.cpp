@@ -226,6 +226,8 @@ namespace RB::Bodies
 			std::vector<Splat>                        pendingSplats;
 			struct Mark { RunPoint a, b; float w; bool cut; };
 			std::vector<Mark>                         pending;  // cuts waiting for the sheet
+			struct CutLine { std::vector<RunPoint> pts; std::vector<float> w; };
+			std::vector<CutLine>                      pendingCuts;   // whole cuts waiting for the sheet (one gash each)
 			struct Crater { std::int32_t tri; V3 bc; float r; };
 			std::vector<Crater>                       pendingCraters;
 			// wounds with depth (TTWVR-style): redrawn from the camera's angle so their insides show
@@ -1238,6 +1240,64 @@ namespace RB::Bodies
 			sh.nx1 = std::max(sh.nx1, x); sh.ny1 = std::max(sh.ny1, y);
 		}
 
+		// one texel of a cut: d = distance from the cut line (texels), (dx, dy) = from the line to the texel, side = which
+		// side of the line, rs0 = the gash's half width here, wHere = the stroke width here (taper), along = how far
+		// along the cut this is (texels): the gash opens and narrows slowly along its length, never in beads
+		void ShadeCut(Sheet& sh, int x, int y, float d, float dx, float dy, float sideS, float rs0, float wHere, float along)
+		{
+			// jagged: the gash opens and narrows along its length (one slow change down the whole cut), the lips are frayed
+			const float fx = float(x), fy = float(y);
+			const float open = 0.82f + 0.36f * VNoise(along / 60.f, 17.3f);
+			const float fray = (VNoise(fx / 1.8f + 37.f, fy / 1.8f) - 0.5f) * 2.2f + (VNoise(fx / 4.f, fy / 4.f + 91.f) - 0.5f) * 1.6f;
+			const float rsJ = std::max(0.8f, rs0 * open + fray);
+			// one lip is cut steeper than the other (the blade comes in at an angle)
+			const float dE = d * (sideS > 0.f ? 1.f : 1.45f);
+			auto* q = &sh.rgba[(std::size_t(y) * kSheetN + x) * 4];
+			auto mixc = [&](float cr, float cg, float cb, float a) {
+				q[0] = std::uint8_t(q[0] + (cr - q[0]) * a);
+				q[1] = std::uint8_t(q[1] + (cg - q[1]) * a);
+				q[2] = std::uint8_t(q[2] + (cb - q[2]) * a);
+			};
+			// soaked margin: feathered, patchy dark crimson, matte; the cloth shows through it
+			const float marg = rsJ * 2.4f + 1.5f;
+			if (dE < marg) {
+				const float m = std::clamp(1.f - (dE - rsJ) / (marg - rsJ), 0.f, 1.f);
+				const float patch = 0.55f + 0.45f * VNoise(fx / 6.f + 13.f, fy / 6.f);
+				const float am = (dE <= rsJ) ? 1.f : std::pow(m, 1.4f) * patch;
+				if (am > 0.01f) {
+					mixc(70.f, 9.f, 9.f, std::min(1.f, am * 1.1f));
+					q[3] = std::uint8_t(std::max(float(q[3]), am * 225.f));
+					TornPixel(sh, x, y, 0.f, 0.f, std::uint8_t(12 + (1.f - am) * 90.f), false);
+				}
+			}
+			// the lips: torn, frayed normals (no smooth tube), matte
+			if (dE > rsJ * 0.55f && dE < rsJ * 1.7f) {
+				const float band = 1.f - std::fabs(dE - rsJ) / (rsJ * 0.75f);
+				if (band > 0.f && d > 1e-3f) {
+					const float ox = dx / d, oy = dy / d;
+					const float steep = (sideS > 0.f ? 1.4f : 0.8f) * band;
+					const float n1 = (VNoise(fx / 1.3f, fy / 1.3f + 7.f) - 0.5f) * 1.6f, n2 = (VNoise(fx / 1.3f + 5.f, fy / 1.3f) - 0.5f) * 1.6f;
+					TornPixel(sh, x, y, -ox * steep + n1 * band, oy * steep + n2 * band, 10, true);
+				}
+			}
+			// inside: near-black crease, a V that is deepest on the cut line
+			if (dE < rsJ) {
+				const float e = std::clamp(1.f - dE / rsJ, 0.f, 1.f);
+				mixc(30.f, 3.f, 3.f, std::clamp(e * 1.6f, 0.f, 1.f));
+				q[3] = 255;
+			}
+			// the depth is one clean trench along the whole cut: no fraying, no lopsided lip, only a slow widening
+			// and narrowing along its length (never per texel or per stroke, which read as a row of holes)
+			{
+				const float taper = std::clamp(wHere / 0.6f, 0.3f, 1.f);
+				const float rsD = std::max(0.9f, rs0 * 0.75f * taper) * (0.88f + 0.24f * VNoise(along / 90.f, 5.1f));
+				if (d < rsD) {
+					const float e = std::clamp(1.f - d / rsD, 0.f, 1.f);
+					WoundPixel(sh, x, y, e * e * (3.f - 2.f * e));
+				}
+			}
+		}
+
 		void PaintStroke(Body& b, const RunPoint& A, const RunPoint& B, float wA, float wB, bool cut)
 		{
 			auto* sh = b.sheet.get();
@@ -1281,64 +1341,7 @@ namespace RB::Bodies
 					if (cut) {
 						const float d = std::sqrt(dx * dx + dy * dy);
 						const float rs0 = std::max(1.4f, gashA + (gashB - gashA) * t);
-						// jagged: the gash opens and narrows along its length, the lips are frayed
-						const float fx = float(x), fy = float(y);
-						const float open = 0.8f + 0.4f * VNoise(fx / 34.f, fy / 34.f);
-						const float fray = (VNoise(fx / 1.8f + 37.f, fy / 1.8f) - 0.5f) * 2.2f + (VNoise(fx / 4.f, fy / 4.f + 91.f) - 0.5f) * 1.6f;
-						const float rsJ = std::max(0.8f, rs0 * open + fray);
-						// one lip is cut steeper than the other (the blade comes in at an angle)
-						const float sideS = px * ey - py * ex;
-						const float dE = d * (sideS > 0.f ? 1.f : 1.45f);
-						auto* q = &sh->rgba[(std::size_t(y) * kSheetN + x) * 4];
-						auto mixc = [&](float cr, float cg, float cb, float a) {
-							q[0] = std::uint8_t(q[0] + (cr - q[0]) * a);
-							q[1] = std::uint8_t(q[1] + (cg - q[1]) * a);
-							q[2] = std::uint8_t(q[2] + (cb - q[2]) * a);
-						};
-						// soaked margin: feathered, patchy dark crimson, matte; the cloth shows through it
-						const float marg = rsJ * 2.4f + 1.5f;
-						if (dE < marg) {
-							const float m = std::clamp(1.f - (dE - rsJ) / (marg - rsJ), 0.f, 1.f);
-							const float patch = 0.55f + 0.45f * VNoise(fx / 6.f + 13.f, fy / 6.f);
-							const float am = (dE <= rsJ) ? 1.f : std::pow(m, 1.4f) * patch;
-							if (am > 0.01f) {
-								mixc(61.f, 8.f, 8.f, std::min(1.f, am * 1.1f));
-								q[3] = std::uint8_t(std::max(float(q[3]), am * 225.f));
-								TornPixel(*sh, x, y, 0.f, 0.f, std::uint8_t(12 + (1.f - am) * 90.f), false);
-							}
-						}
-						// the lips: torn, frayed normals (no smooth tube), matte
-						if (dE > rsJ * 0.55f && dE < rsJ * 1.7f) {
-							const float band = 1.f - std::fabs(dE - rsJ) / (rsJ * 0.75f);
-							if (band > 0.f && d > 1e-3f) {
-								const float ox = dx / d, oy = dy / d;
-								const float steep = (sideS > 0.f ? 1.4f : 0.8f) * band;
-								const float n1 = (VNoise(fx / 1.3f, fy / 1.3f + 7.f) - 0.5f) * 1.6f, n2 = (VNoise(fx / 1.3f + 5.f, fy / 1.3f) - 0.5f) * 1.6f;
-								TornPixel(*sh, x, y, -ox * steep + n1 * band, oy * steep + n2 * band, 10, true);
-							}
-						}
-						// inside: near-black crease, a V that is deepest on the cut line
-						if (dE < rsJ) {
-							const float e = std::clamp(1.f - dE / rsJ, 0.f, 1.f);
-							mixc(26.f, 3.f, 3.f, std::clamp(e * 1.6f, 0.f, 1.f));
-							q[3] = 255;
-						}
-						// the depth is one clean slit along the whole cut: no fraying, no lopsided lip, only a slow
-						// widening and narrowing along its length. The frayed lips above are paint only, so the cut
-						// reads as one continuous opening instead of a row of beads.
-						{
-							// wide enough to see into (at least ~2.5 cm across): a narrower slit only ever shows its lip
-							// narrow, pointed at both ends (w follows the stroke's own taper), and opening and
-							// closing slowly along its length - irregular, but never beads
-							const float taper = std::clamp((wA + (wB - wA) * t) / 0.6f, 0.3f, 1.f);
-							// inside the painted crease (its frayed dark edge stays visible around the opening), and
-							// sloping from nothing at the edge to full depth on the cut line, so it has no outline
-							const float rsD = std::max(0.9f, rs0 * 0.75f * taper) * (0.75f + 0.5f * VNoise(fx / 14.f, fy / 14.f));
-							if (d < rsD) {
-								const float e = std::clamp(1.f - d / rsD, 0.f, 1.f);
-								WoundPixel(*sh, x, y, e * e * (3.f - 2.f * e));
-							}
-						}
+						ShadeCut(*sh, x, y, d, dx, dy, px * ey - py * ex, rs0, wA + (wB - wA) * t, t * std::sqrt(el2));
 						continue;
 					}
 					const float a = std::clamp(r + 0.75f - std::sqrt(dx * dx + dy * dy), 0.f, 1.f);
@@ -1365,6 +1368,86 @@ namespace RB::Bodies
 				}
 			sh->dx0 = std::min(sh->dx0, x0); sh->dy0 = std::min(sh->dy0, y0);
 			sh->dx1 = std::max(sh->dx1, x1); sh->dy1 = std::max(sh->dy1, y1);
+		}
+
+		// a whole cut in one pass: every texel is shaded once, from its distance to the nearest point of the cut's
+		// line, so the cut is one continuous gash (painted stroke by stroke, the round ends of each piece overlapped
+		// and darkened twice, and each piece had its own width: a chain of beads, or holes in a row)
+		void PaintCut(Body& b, const std::vector<RunPoint>& pts, const std::vector<float>& w, std::size_t first, std::size_t last)
+		{
+			auto* sh = b.sheet.get();
+			if (!sh || last <= first || last >= pts.size()) return;
+			const float N = float(kSheetN);
+			auto restAt = [&](const RunPoint& p) {
+				return b.rest[b.mesh.idx[p.tri * 3]] * p.bary.x + b.rest[b.mesh.idx[p.tri * 3 + 1]] * p.bary.y + b.rest[b.mesh.idx[p.tri * 3 + 2]] * p.bary.z;
+			};
+			// texel positions, unwrapped from the first point; a jump across a UV seam splits the cut in two
+			std::vector<float> X, Y, S, K;
+			auto wrap = [](float t) { return t - std::floor(t); };
+			const auto u0 = UVAt(b, pts[first].tri, pts[first].bary);
+			X.push_back(wrap(u0[0]) * N); Y.push_back(wrap(u0[1]) * N); S.push_back(0.f);
+			K.push_back(UnitsPerUV(b, pts[first].tri));
+			for (std::size_t i = first + 1; i <= last; ++i) {
+				const auto ua = UVAt(b, pts[i - 1].tri, pts[i - 1].bary), ub = UVAt(b, pts[i].tri, pts[i].bary);
+				float k = UnitsPerUV(b, pts[i].tri);
+				if (k <= 0.f) k = K.back();
+				const float duv = std::hypot(ub[0] - ua[0], ub[1] - ua[1]);
+				const float d3 = len(restAt(pts[i]) - restAt(pts[i - 1]));
+				if (k <= 0.f || duv * k > d3 * 3.f + 1.f) {
+					++b.stat[3];
+					Dbg("cut on '{}': crosses a uv seam at point {} - drawn in two parts", b.geom->name.c_str(), i);
+					PaintCut(b, pts, w, first, i - 1);
+					PaintCut(b, pts, w, i, last);
+					return;
+				}
+				X.push_back(X.back() + (ub[0] - ua[0]) * N);
+				Y.push_back(Y.back() + (ub[1] - ua[1]) * N);
+				S.push_back(S.back() + std::hypot(X.back() - X[X.size() - 2], Y.back() - Y[Y.size() - 2]));
+				K.push_back(k);
+			}
+			const std::size_t n = X.size();
+			std::vector<float> G(n), W(n);
+			float gmax = 0.f;
+			for (std::size_t i = 0; i < n; ++i) {
+				const float k = K[i] > 0.f ? K[i] : K[0];
+				if (k <= 0.f) { ++b.stat[2]; return; }
+				W[i] = w[first + i];
+				G[i] = std::max(1.4f, std::clamp(W[i] * 0.6f, 0.38f, 0.85f) / k * N);
+				gmax = std::max(gmax, G[i]);
+			}
+			const float rmax = gmax * 1.25f * 2.4f * 1.45f + 6.f;
+			float lx = 1e30f, ly = 1e30f, hx = -1e30f, hy = -1e30f;
+			for (std::size_t i = 0; i < n; ++i) { lx = std::min(lx, X[i]); ly = std::min(ly, Y[i]); hx = std::max(hx, X[i]); hy = std::max(hy, Y[i]); }
+			const int x0 = std::max(0, int(std::floor(lx - rmax))), x1 = std::min(kSheetN - 1, int(std::ceil(hx + rmax)));
+			const int y0 = std::max(0, int(std::floor(ly - rmax))), y1 = std::min(kSheetN - 1, int(std::ceil(hy + rmax)));
+			if (x1 < x0 || y1 < y0 || std::size_t(x1 - x0) * std::size_t(y1 - y0) > 400000) {
+				++b.stat[4];
+				Dbg("cut on '{}': REJECTED (too big on the texture)", b.geom->name.c_str());
+				return;
+			}
+			++b.stat[0];
+			for (int y = y0; y <= y1; ++y)
+				for (int x = x0; x <= x1; ++x) {
+					const float px = x + 0.5f, py = y + 0.5f;
+					float bd2 = 1e30f, bdx = 0.f, bdy = 0.f, bside = 0.f, bt = 0.f;
+					std::size_t bs = 0;
+					for (std::size_t i = 0; i + 1 < n; ++i) {
+						const float ex = X[i + 1] - X[i], ey = Y[i + 1] - Y[i], el2 = ex * ex + ey * ey;
+						const float rx = px - X[i], ry = py - Y[i];
+						const float t = el2 > 1e-6f ? std::clamp((rx * ex + ry * ey) / el2, 0.f, 1.f) : 0.f;
+						const float dx = rx - ex * t, dy = ry - ey * t, d2 = dx * dx + dy * dy;
+						if (d2 < bd2) { bd2 = d2; bdx = dx; bdy = dy; bside = rx * ey - ry * ex; bt = t; bs = i; }
+					}
+					const float d = std::sqrt(bd2);
+					if (d > rmax) continue;
+					const float rs0 = G[bs] + (G[bs + 1] - G[bs]) * bt;
+					const float wh = W[bs] + (W[bs + 1] - W[bs]) * bt;
+					const float along = S[bs] + (S[bs + 1] - S[bs]) * bt;
+					ShadeCut(*sh, x, y, d, bdx, bdy, bside, rs0, wh, along);
+				}
+			sh->dx0 = std::min(sh->dx0, x0); sh->dy0 = std::min(sh->dy0, y0);
+			sh->dx1 = std::max(sh->dx1, x1); sh->dy1 = std::max(sh->dy1, y1);
+			Dbg("cut on '{}': one gash of {} points, {:.0f} texels long", b.geom->name.c_str(), n, S.back());
 		}
 
 		// TTWVR bruise art (4 stages x 4 variants, 128x128 RGBA), from SKSE/Plugins/RealBlood_bruises.bin
@@ -2559,10 +2642,16 @@ namespace RB::Bodies
 					line.push_back(RunPoint{ bt, bb, 1.f, 0.f });
 					line.insert(line.end(), pts[0].begin(), pts[0].end());
 					const int n = int(line.size());
-					for (int i = 1; i < n; ++i) {
-						const float u = (float(i) - 0.5f) / float(std::max(1, n - 1));
-						const float wv = 0.5f * std::sin(3.14159f * u) + 0.12f;  // pointed ends
-						b.pending.push_back({ line[i - 1], line[i], wv * std::clamp(width / 18.f, 0.6f, 1.5f), true });
+					{
+						// one cut, painted whole (pointed at both ends, widest in the middle)
+						Body::CutLine cl;
+						cl.pts = line;
+						for (int i = 0; i < n; ++i) {
+							const float u = float(i) / float(std::max(1, n - 1));
+							cl.w.push_back((0.5f * std::sin(3.14159f * u) + 0.12f) * std::clamp(width / 18.f, 0.6f, 1.5f));
+						}
+						if (n >= 2) b.pendingCuts.push_back(std::move(cl));
+						else b.pending.push_back({ line[0], line[0], 0.62f * std::clamp(width / 18.f, 0.6f, 1.5f), true });
 					}
 					Dbg("  cut walked along the surface: {} points ({} / {} each way)", n, pts[1].size(), pts[0].size());
 					// runs leave from points on the cut as it was actually drawn (it curves now)
@@ -4896,6 +4985,10 @@ namespace RB::Bodies
 				auto pc = std::move(b.pendingCraters);
 				b.pendingCraters.clear();
 				for (auto& c : pc) PaintCrater(b, c.tri, c.bc, c.r);
+			}
+			if (b.sheet && !b.pendingCuts.empty()) {
+				for (auto& c : b.pendingCuts) PaintCut(b, c.pts, c.w, 0, c.pts.size() - 1);
+				b.pendingCuts.clear();
 			}
 			if (b.sheet && !b.pending.empty()) {
 				for (auto& m : b.pending) PaintStroke(b, m.a, m.b, m.w, m.w, m.cut);
