@@ -4682,6 +4682,165 @@ namespace RB::Bodies
 			return rim;
 		}
 
+		// ---- a plain (unskinned) neck cap cannot take the blood layer, so its ring is made of 3D blood: beads of
+		// blood laid round the edge of its cut face, glued to the cap (placed from the cap's own space every frame,
+		// so they move with the body), swelling in over the first seconds, a little drawn out down the stump
+		struct CapRing
+		{
+			RE::NiPointer<RE::BSTriShape> cap;
+			RE::ActorHandle               actor;
+			std::vector<V3>               p, n;   // cap space: points round the cut face's edge, and the outward normal there
+			std::vector<RE::NiPointer<RE::BSTempEffectParticle>> fx;
+			std::vector<float>            size;
+			float                         t0 = 0.f;
+		};
+		std::vector<CapRing> g_capRings;
+
+		// the edge of a plain cap's cut face (the end facing a_dirWorld), in the cap's own space
+		bool CapCutEdgeLocal(RE::BSTriShape* cap, const V3& a_dirWorld, std::vector<V3>& outP, std::vector<V3>& outN)
+		{
+			auto* rd = cap ? cap->GetGeometryRuntimeData().rendererData : nullptr;
+			if (!rd || !rd->rawVertexData || !rd->rawIndexData) return false;
+			const auto& td = cap->GetTrishapeRuntimeData();
+			const std::uint32_t nv = td.vertexCount, nt = td.triangleCount;
+			auto vd = rd->vertexDesc;
+			const std::uint64_t desc = *reinterpret_cast<const std::uint64_t*>(&vd);
+			const std::uint32_t stride = std::uint32_t(desc & 0xF) * 4;
+			using VF = RE::BSGraphics::Vertex;
+			if (!nv || !nt || !stride || !vd.HasFlag(VF::VF_VERTEX)) return false;
+			const auto oTd = vd.GetAttributeOffset(VF::VA_TEXCOORD0);
+			const bool full = vd.HasFlag(VF::VF_FULLPREC) || (vd.HasFlag(VF::VF_UV) && oTd >= 16);
+			std::vector<V3> pos(nv);
+			V3 mid{};
+			for (std::uint32_t v = 0; v < nv; ++v) {
+				const std::uint8_t* q = rd->rawVertexData + std::size_t(v) * stride;
+				if (full) { const float* f = reinterpret_cast<const float*>(q); pos[v] = { f[0], f[1], f[2] }; }
+				else { const std::uint16_t* h = reinterpret_cast<const std::uint16_t*>(q); pos[v] = { Half(h[0]), Half(h[1]), Half(h[2]) }; }
+				mid = mid + pos[v];
+			}
+			mid = mid * (1.f / float(nv));
+			// the outward direction in the cap's space
+			const RE::NiMatrix3& R = cap->world.rotate;
+			V3 dir{ R.entry[0][0] * a_dirWorld.x + R.entry[1][0] * a_dirWorld.y + R.entry[2][0] * a_dirWorld.z,
+				R.entry[0][1] * a_dirWorld.x + R.entry[1][1] * a_dirWorld.y + R.entry[2][1] * a_dirWorld.z,
+				R.entry[0][2] * a_dirWorld.x + R.entry[1][2] * a_dirWorld.y + R.entry[2][2] * a_dirWorld.z };
+			if (len(dir) < 1e-4f) return false;
+			dir = norm(dir);
+			float lo = 1e30f, hi = -1e30f;
+			for (auto& q : pos) { lo = std::min(lo, dot(q, dir)); hi = std::max(hi, dot(q, dir)); }
+			if (!(hi > lo)) return false;
+			// welded edges -> the triangles on each
+			std::unordered_map<std::uint64_t, std::uint32_t> weldOf;
+			std::vector<std::uint32_t> weld(nv);
+			for (std::uint32_t v = 0; v < nv; ++v) {
+				const auto qx = std::int64_t(std::lround(pos[v].x * 100.f)) & 0x1FFFFF, qy = std::int64_t(std::lround(pos[v].y * 100.f)) & 0x1FFFFF,
+						   qz = std::int64_t(std::lround(pos[v].z * 100.f)) & 0x1FFFFF;
+				weld[v] = weldOf.emplace(std::uint64_t(qx) | (std::uint64_t(qy) << 21) | (std::uint64_t(qz) << 42), v).first->second;
+			}
+			std::vector<std::uint8_t> top(nt, 0);
+			std::vector<V3> cen(nt), nrm(nt);
+			std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> onEdge;
+			for (std::uint32_t t = 0; t < nt; ++t) {
+				const std::uint16_t* ix = rd->rawIndexData + t * 3;
+				if (ix[0] >= nv || ix[1] >= nv || ix[2] >= nv) return false;
+				const V3 &a = pos[ix[0]], &b2 = pos[ix[1]], &c = pos[ix[2]];
+				cen[t] = (a + b2 + c) * (1.f / 3.f);
+				V3 n = cross(b2 - a, c - a);
+				if (len(n) < 1e-6f) continue;
+				n = norm(n);
+				if (dot(n, cen[t] - mid) < 0.f) n = n * -1.f;   // outward
+				nrm[t] = n;
+				if (dot(cen[t], dir) > lo + 0.55f * (hi - lo) && dot(n, dir) > 0.3f) top[t] = 1;
+				for (int e = 0; e < 3; ++e) {
+					const std::uint32_t wa = weld[ix[e]], wb = weld[ix[(e + 1) % 3]];
+					if (wa != wb) onEdge[(std::uint64_t(std::min(wa, wb)) << 32) | std::max(wa, wb)].push_back(t);
+				}
+			}
+			// the cut face's edge: its triangles that share an edge with the side of the stump (or end at an open edge)
+			std::vector<std::uint32_t> rim;
+			std::vector<std::uint8_t> isRim(nt, 0);
+			for (auto& [key, ts] : onEdge) {
+				bool anyTop = false, anySide = ts.size() < 2;
+				for (auto t : ts) { if (top[t]) anyTop = true; else anySide = true; }
+				if (anyTop && anySide)
+					for (auto t : ts) if (top[t] && !isRim[t]) { isRim[t] = 1; rim.push_back(t); }
+			}
+			if (rim.empty()) return false;
+			// spread round the edge: order by angle about the cut face's middle, then take up to 16 evenly
+			V3 c0{};
+			for (auto t : rim) c0 = c0 + cen[t];
+			c0 = c0 * (1.f / float(rim.size()));
+			V3 ax = cross(dir, std::fabs(dir.x) < 0.9f ? V3{ 1, 0, 0 } : V3{ 0, 1, 0 });
+			ax = norm(ax);
+			const V3 ay = cross(dir, ax);
+			std::sort(rim.begin(), rim.end(), [&](std::uint32_t a, std::uint32_t b2) {
+				const V3 da = cen[a] - c0, db = cen[b2] - c0;
+				return std::atan2(dot(da, ay), dot(da, ax)) < std::atan2(dot(db, ay), dot(db, ax));
+			});
+			const std::size_t want = std::min<std::size_t>(16, rim.size());
+			for (std::size_t i = 0; i < want; ++i) {
+				const auto t = rim[(i * rim.size()) / want];
+				outP.push_back(cen[t]);
+				// the bead leans out over the side: between the face's normal and outward from the middle
+				const V3 side = cen[t] - c0 - dir * dot(cen[t] - c0, dir);
+				outN.push_back(norm(nrm[t] + (len(side) > 1e-4f ? norm(side) : V3{})));
+			}
+			return true;
+		}
+
+		void UpdateCapRings()
+		{
+			if (g_capRings.empty()) return;
+			auto* pc = RE::PlayerCharacter::GetSingleton();
+			auto* cell = pc ? pc->GetParentCell() : nullptr;
+			for (auto& r : g_capRings) {
+				auto aref = r.actor.get();
+				bool live = cell && s.drawDrops && aref && r.cap && r.cap->parent && g_time - r.t0 < 240.f && g_time >= r.t0;
+				for (RE::NiAVObject* o = r.cap.get(); live && o; o = o->parent)
+					if (o->GetFlags().any(RE::NiAVObject::Flag::kHidden) || o->GetAppCulled()) live = false;
+				if (!live) { for (auto& f : r.fx) KillFx(f); r.fx.clear(); r.cap.reset(); continue; }
+				r.fx.resize(r.p.size());
+				const float grow = std::clamp((g_time - r.t0) / 2.5f, 0.25f, 1.f);
+				const auto& W = r.cap->world;
+				for (std::size_t i = 0; i < r.p.size(); ++i) {
+					const V3 at0 = P3(W * N3(r.p[i]));
+					V3 n = P3(W.rotate * N3(r.n[i]));
+					if (len(n) < 1e-4f) continue;
+					n = norm(n);
+					V3 f = V3{ 0, 0, -1 } - n * -n.z;   // down, along the stump
+					f = len(f) < 0.05f ? norm(cross(n, std::fabs(n.x) < 0.9f ? V3{ 1, 0, 0 } : V3{ 0, 1, 0 })) : norm(f);
+					const V3 x = norm(cross(f, n));
+					const V3 z = cross(x, f);
+					const float scale = r.size[i] * grow * s.dropScale;
+					const V3 at = at0 + n * (0.2f * scale) + f * (0.5f * scale);
+					RE::NiMatrix3 m;
+					m.entry[0][0] = x.x; m.entry[0][1] = f.x; m.entry[0][2] = z.x;
+					m.entry[1][0] = x.y; m.entry[1][1] = f.y; m.entry[1][2] = z.y;
+					m.entry[2][0] = x.z; m.entry[2][1] = f.z; m.entry[2][2] = z.z;
+					auto& fx = r.fx[i];
+					if (fx && fx->age > fx->lifetime - 1.f) KillFx(fx);
+					if (!fx) {
+						fx.reset(RE::BSTempEffectParticle::Spawn(cell, 30.f, "RealBlood\\drop.nif", m, N3(at), scale, 7, nullptr));
+						if (!fx) continue;
+					}
+					auto* obj = fx->particleObject.get();
+					if (!obj) continue;
+					TintDrop(obj);
+					RE::NiMatrix3 ms = m;
+					for (int k = 0; k < 3; ++k) { ms.entry[k][0] *= 1.1f; ms.entry[k][1] *= 1.9f; ms.entry[k][2] *= 0.45f; }   // a flat smear drawn down the stump
+					RE::NiTransform w;
+					w.rotate = ms;
+					w.translate = N3(at);
+					w.scale = scale;
+					obj->local = obj->parent ? obj->parent->world.Invert() * w : w;
+					obj->GetFlags().reset(RE::NiAVObject::Flag::kHidden);
+					RE::NiUpdateData ud{};
+					obj->Update(ud);
+				}
+			}
+			std::erase_if(g_capRings, [](const CapRing& r) { return !r.cap; });
+		}
+
 		// the blood ring at the cap's rim: every triangle of a skin or clothes piece that touches the rim is soaked,
 		// and runs leave from round it (down the neck onto the chest, or down the limb)
 		int RingAtRim(Body& b, const std::vector<V3>& rim, const V3& capC, float capR, const V3& out, float tol)
@@ -4758,7 +4917,20 @@ namespace RB::Bodies
 						const int n = RingOnCap(*cb, bodyOut);
 						Dbg("stump: neck - blood ring on the cut face of the body's cap '{}' ({} rim triangles)", cap->name.c_str(), n);
 						// (and on round the cap's edge on the skin and clothes, below)
-					} else Dbg("stump: neck - the body's cap '{}' cannot carry blood (not skinned)", cap->name.c_str());
+					} else {
+						// a plain cap: the ring round its cut face is made of 3D blood that rides the cap
+						CapRing cr;
+						if (CapCutEdgeLocal(cap, bodyOut, cr.p, cr.n)) {
+							cr.cap = RE::NiPointer<RE::BSTriShape>(cap);
+							cr.actor = a->GetHandle();
+							cr.t0 = g_time;
+							Rng rr; rr.s = std::uint32_t(reinterpret_cast<std::uintptr_t>(cap)) | 1u;
+							for (std::size_t i = 0; i < cr.p.size(); ++i) cr.size.push_back((0.75f + rr() * 0.5f) * std::clamp(cap->worldBound.radius / 8.f, 0.6f, 1.4f));
+							Dbg("stump: neck - the body's cap '{}' is plain: a ring of {} blood beads round its cut face", cap->name.c_str(), cr.p.size());
+							if (g_capRings.size() >= 8) { for (auto& f : g_capRings.front().fx) KillFx(f); g_capRings.erase(g_capRings.begin()); }
+							g_capRings.push_back(std::move(cr));
+						} else Dbg("stump: neck - the body's cap '{}' is plain and its cut face could not be read", cap->name.c_str());
+					}
 				} else Dbg("stump: neck - no cap on the body's side of the cut");
 			}
 			const bool headAway = neck && len(headAt - bodyAt) > 15.f;
@@ -5363,6 +5535,7 @@ namespace RB::Bodies
 		DoMirrors();
 		g_prof.Mark("hops+mirrors");
 		StepDrops(a_dt);
+		UpdateCapRings();
 		g_prof.Mark("drops");
 		++g_frame;
 	}
