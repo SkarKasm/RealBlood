@@ -2866,6 +2866,45 @@ namespace RB::Bodies
 			return WoundAt(tri, d->at<V3>(kOrigin), norm(Col(*d, 1)), H0, d->at<float>(kWidth), norm(d->at<V3>(kDir)), a_cut, a_maxGap, d);
 		}
 
+		// where each person's wounds are, kept on the nearest bone so they follow the body as it falls: the pools
+		// under the dead start there
+		struct WoundSpot { RE::BSFixedString node; V3 local{}; };
+		struct BodyWounds
+		{
+			WoundSpot torso, last;
+			int       torsoWounds = 0;
+			bool      lastOnLimb = false, stump = false, pooled = false;
+			float     t = 0.f;
+		};
+		std::unordered_map<std::uint32_t, BodyWounds> g_bodyWounds;   // by actor FormID
+		void NoteWound(RE::BSTriShape* tri, const V3& at)
+		{
+			auto* ref = tri->GetUserData();
+			auto* a = ref ? ref->As<RE::Actor>() : nullptr;
+			auto* sk = tri->GetGeometryRuntimeData().skinInstance.get();
+			if (!a || !sk || !sk->bones || !sk->skinData) return;
+			RE::NiAVObject* near_ = nullptr;
+			float           best = 1e30f;
+			for (std::uint32_t i = 0; i < sk->skinData->bones; ++i) {
+				auto* n = sk->bones[i];
+				if (!n || n->name.empty()) continue;
+				if (const float d = len(P3(n->world.translate) - at); d < best) { best = d; near_ = n; }
+			}
+			if (!near_) return;
+			WoundSpot w;
+			w.node = near_->name;
+			w.local = P3(near_->world.Invert() * RE::NiPoint3{ at.x, at.y, at.z });
+			bool limb = false;
+			for (auto* t : { "arm", "hand", "finger", "thigh", "calf", "foot", "toe", "head", "neck" }) limb = limb || HasText(near_->name.c_str(), t);
+			if (g_bodyWounds.size() > 256) g_bodyWounds.clear();
+			auto& b = g_bodyWounds[a->GetFormID()];
+			if (g_time - b.t > 120.f && !a->IsDead()) b = {};
+			b.t = g_time;
+			b.last = w;
+			b.lastOnLimb = limb;
+			if (!limb) { b.torso = w; ++b.torsoWounds; }
+		}
+
 		// per actor: when it last got a wound (any source), so the fallbacks don't double up
 		std::unordered_map<std::uint32_t, double> g_actorWoundTime;
 		struct LastWound { RE::BSTriShape* geom; std::int32_t tri; V3 bc; double t; std::uint64_t serial = 0; };
@@ -2958,6 +2997,7 @@ namespace RB::Bodies
 			const bool  heavy = width > 26.f || b.rng() < 0.12f;
 			g_lastWound = o;
 			g_lastWoundTime = g_time;
+			NoteWound(tri, o);
 			b.wounds.push_back(MakeWound(bt, bb, size, heavy, b.rng));
 			// Sanguine Symphony blade cuts: the cut is a line down the middle of the decal along its
 			// height axis (column 1), over about 27% of the height each way. Runs leave from that line.
@@ -3276,7 +3316,7 @@ namespace RB::Bodies
 			d.at<float>(0x50) = h * k;
 		}
 		constexpr float kPoolMaxR = 11.f;   // a pool's largest half width, units
-		constexpr float kStumpPoolMaxR = 36.f;   // ... and of the one under a stump (a severed neck)
+		constexpr float kStumpPoolMaxR = 42.f;   // ... and of the ones under a stump or a dead body
 
 		bool IsBloodSet(const RE::BGSTextureSet* ts)
 		{
@@ -5723,6 +5763,8 @@ namespace RB::Bodies
 			int                           bone;
 			RE::NiPointer<RE::NiAVObject> piece;
 			RE::BSFixedString             name;            // the gore piece's: later cuts swap the pieces for new ones
+			bool                          body = false;    // under a dead body's wound, not a stump
+			WoundSpot                     spot;            // that wound (no bone: the middle of the body)
 			int                           kind;
 			float                         maxR;            // units (70 is a metre)
 			float                         until;           // gives up when the stump never comes to rest
@@ -5739,6 +5781,11 @@ namespace RB::Bodies
 		void AddStumpPool(RE::Actor* a, int bone, RE::NiPointer<RE::NiAVObject> piece, const char* name)
 		{
 			if (!s.pools || s.stumpPoolSize <= 0.f || g_stumpPools.size() >= 32) return;
+			{
+				auto& bw = g_bodyWounds[a->GetFormID()];
+				bw.stump = true;
+				bw.t = g_time;
+			}
 			float R = 22.f;
 			if (HasText(name, "neck") || HasText(name, "head") || HasText(name, "decapitat")) R = 34.f;
 			else if (HasText(name, "thigh")) R = 31.f;
@@ -5755,6 +5802,64 @@ namespace RB::Bodies
 			p.maxR = std::min(R * (0.88f + g_stumpRng() * 0.24f), kStumpPoolMaxR) * s.stumpPoolSize * s.stainScale;
 			p.until = g_time + 90.f;
 			g_stumpPools.push_back(std::move(p));
+		}
+
+		// skeletons, draugr, ghosts, stone and ice have nothing in them to pool
+		bool BleedsOut(RE::Actor* a)
+		{
+			auto* race = a->GetRace();
+			auto* m = race ? race->bloodImpactMaterial : nullptr;
+			if (a->IsGhost()) return false;
+			if (!m) return true;
+			for (auto* t : { "bone", "stone", "ice", "ghost", "wood" }) if (HasText(m->materialName.c_str(), t)) return false;
+			return true;
+		}
+
+		void AddBodyPool(RE::Actor* a, const WoundSpot& w, float R)
+		{
+			if (g_stumpPools.size() >= 32) return;
+			StumpPool p;
+			p.actor = a->GetHandle();
+			p.bone = 0;
+			p.body = true;
+			p.spot = w;
+			p.kind = KindOf(a);
+			p.maxR = std::min(R * (0.9f + g_stumpRng() * 0.2f), kStumpPoolMaxR) * s.stumpPoolSize * s.stainScale;
+			p.until = g_time + 90.f;
+			g_stumpPools.push_back(std::move(p));
+		}
+
+		// everyone who died of wounds: a pool under the torso, and a smaller one under the last wound when that
+		// was on a limb (which has not come off: a stump has its own)
+		void WatchDead()
+		{
+			static float next = 0.f;
+			if (g_time < next || !s.pools || s.stumpPoolSize <= 0.f) return;
+			next = g_time + 0.5f;
+			for (auto it = g_bodyWounds.begin(); it != g_bodyWounds.end();) {
+				auto& b = it->second;
+				auto* a = RE::TESForm::LookupByID<RE::Actor>(it->first);
+				const bool dead = a && a->IsDead();
+				if (!a || (!dead && g_time - b.t > 120.f)) { it = g_bodyWounds.erase(it); continue; }
+				if (!dead) b.pooled = false;
+				else if (!b.pooled && a->Get3D(false)) {
+					b.pooled = true;
+					if (BleedsOut(a)) {
+						AddBodyPool(a, b.torso, b.torsoWounds ? 28.f + 3.f * float(std::min(b.torsoWounds, 4)) : 24.f);
+						if (b.lastOnLimb && !b.stump) AddBodyPool(a, b.last, 17.f);
+					}
+				}
+				++it;
+			}
+		}
+
+		bool SpotPoint(RE::NiAVObject* root, const WoundSpot& w, V3& at)
+		{
+			auto* n = w.node.empty() ? nullptr : root->GetObjectByName(w.node);
+			if (n) { at = P3(n->world * RE::NiPoint3{ w.local.x, w.local.y, w.local.z }); return true; }
+			n = root->GetObjectByName("NPC Spine1 [Spn1]");
+			at = n ? P3(n->world.translate) : P3(root->worldBound.center);
+			return true;
 		}
 
 		// the ground straight below, past any body lying in between
@@ -5807,9 +5912,9 @@ namespace RB::Bodies
 					if (root && !p.name.empty() && (!p.piece || !p.piece->parent))
 						if (auto* again = root->GetObjectByName(p.name)) p.piece.reset(again);
 					// the limb is back (a save was loaded): nothing bleeds here any more
-					const bool whole = root && !a->IsDead() && (p.name.empty() ? !BoneGone(root->GetObjectByName(kLimbBones[p.bone])) : !p.piece || !p.piece->parent);
+					const bool whole = root && !a->IsDead() && (p.body || (p.name.empty() ? !BoneGone(root->GetObjectByName(kLimbBones[p.bone])) : !p.piece || !p.piece->parent));
 					if (!a || whole) { p.done = true; continue; }
-					const bool have = root && (p.name.empty() || (p.piece && p.piece->parent)) && StumpPoint(a.get(), p.bone, at, out, p.piece.get());
+					const bool have = root && (p.body ? SpotPoint(root, p.spot, at) : (p.name.empty() || (p.piece && p.piece->parent)) && StumpPoint(a.get(), p.bone, at, out, p.piece.get()));
 					if (have) {
 						p.still = len(at - p.lastAt) < 2.f ? p.still + 1 : 0;
 						p.lastAt = at;
@@ -5838,7 +5943,7 @@ namespace RB::Bodies
 							if (len(p.along) < 0.5f) p.along = V3{ 1, 0, 0 };
 							p.squash = 0.82f + g_stumpRng() * 0.18f;
 							p.t0 = g_time;
-							spdlog::info("stump pool: starts under {}, kind {}, will spread to {:.0f} units across", a->GetName(), p.kind, p.maxR * 2.f);
+							spdlog::info("{} pool: starts under {}, kind {}, will spread to {:.0f} units across", p.body ? "body" : "stump", a->GetName(), p.kind, p.maxR * 2.f);
 						}
 					}
 				}
@@ -5853,7 +5958,7 @@ namespace RB::Bodies
 				p.drawn = R;
 				if (last) {
 					p.done = true;
-					spdlog::info("stump pool: full, {:.0f} units across, on {} pieces", R * 2.f, took);
+					spdlog::info("{} pool: full, {:.0f} units across, on {} pieces", p.body ? "body" : "stump", R * 2.f, took);
 				}
 			}
 			std::erase_if(g_stumpPools, [](const StumpPool& p) { return p.done; });
@@ -6317,6 +6422,7 @@ namespace RB::Bodies
 		WatchDismember();
 		ProcessPulses();
 		ProcessStumpBleeds();
+		WatchDead();
 		ProcessStumpPools();
 		g_prof.Mark("dismember");
 		std::uint32_t sheetsThisFrame = 0, cutsThisFrame = 0;
