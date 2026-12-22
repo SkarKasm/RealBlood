@@ -4,6 +4,9 @@
 /build.done
 /build.request
 
+# This machine's paths for build.cmd (kept local)
+/build.local.cmd
+
 # Kept local: not for the public repo
 /re/
 /save_backup/
