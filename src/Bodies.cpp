@@ -3262,6 +3262,19 @@ namespace RB::Bodies
 			d.at<std::uint8_t>(0xB9) = 1;
 		}
 
+		// Another mod's spray picture holds many small drops and is laid 40 to 80 units wide. Ours is ONE splat, which
+		// at that size is comically big: bring it down to what one splash leaves
+		void ShrinkSplat(DecalData& d)
+		{
+			const float w = d.at<float>(kWidth), h = d.at<float>(0x50) > 0.f ? d.at<float>(0x50) : w;
+			const float big = std::max(w, h);
+			if (!(big > 0.f)) return;
+			const float k = std::min(1.f, std::clamp(big * 0.18f, 5.f, 13.f) * s.stainScale / big);
+			d.at<float>(kWidth) = w * k;
+			d.at<float>(0x50) = h * k;
+		}
+		constexpr float kPoolMaxR = 11.f;   // a pool's largest half width, units
+
 		bool IsBloodSet(const RE::BGSTextureSet* ts)
 		{
 			if (!ts || ts == g_runTS || IsPoolOrRun(ts) || g_bruise.contains(ts))
@@ -3491,7 +3504,7 @@ namespace RB::Bodies
 			bool dup = false;
 			for (auto& rs : g_recentStains) if (g_time - rs.t < 1.5f && len(rs.p - h.p) < base * 0.35f) { dup = true; break; }
 			// (the splat fills about half of its picture)
-			const float across = base * 1.6f / std::sqrt(e), lengthwise = base * 1.6f * std::sqrt(e);
+			const float across = base * 1.1f / std::sqrt(e), lengthwise = base * 1.1f * std::sqrt(e);
 			int took = 0;
 			if (!dup) {
 				took = PlaceWorld(h.obj.get(), h.ref, cell, PickStain(h.kind), h.p, n, along, across, lengthwise);
@@ -3552,7 +3565,7 @@ namespace RB::Bodies
 			std::erase_if(g_runs, [](const WorldRun& r) { return !r.alive; });
 			for (auto& p : g_pools) {
 				// radius grows with volume (TTWVR merges later blood into the nearest pool)
-				const float R = std::min(4.f + std::sqrt(p.vol) * 22.f, 45.f);
+				const float R = std::min(2.f + std::sqrt(p.vol) * 7.f, kPoolMaxR) * s.stainScale;
 				if (p.stamps < 6 && R > p.stampedR * 1.25f && p.cell && p.cell->IsAttached()) {
 					const float a = g_wrng() * 6.28f;
 					const V3 t = norm(cross(p.n, V3{ std::cos(a), std::sin(a), 0.f }));
@@ -3682,7 +3695,23 @@ namespace RB::Bodies
 						if (auto* ours = PickStain(kind)) {
 							if (++n <= 8) spdlog::info("world: '{}' drawn as our own blood, kind {}{}", was->textures[0].textureName.c_str() ? was->textures[0].textureName.c_str() : "", kind, restored ? " (from the save)" : "");
 							DressWorld(*a_data, ours);
+							ShrinkSplat(*a_data);
 						}
+					}
+				}
+				// our own marks saved while they were still drawn far too big
+				else if (restored && s.enable) {
+					auto* ts = a_data->at<const RE::BGSTextureSet*>(kTexSet);
+					bool ours = false, pool = false;
+					for (int k = 0; ts && k < kKinds; ++k) {
+						for (auto* t : g_splatTS[k]) ours = ours || t == ts;
+						pool = pool || g_poolTS[k] == ts;
+					}
+					const float big = std::max(a_data->at<float>(kWidth), a_data->at<float>(0x50));
+					if (ours && big > 30.f) ShrinkSplat(*a_data);
+					else if (const float most = 2.f * kPoolMaxR * s.stainScale; pool && big > most) {
+						a_data->at<float>(kWidth) *= most / big;
+						a_data->at<float>(0x50) *= most / big;
 					}
 				}
 				if (a_data && s.enable) {
