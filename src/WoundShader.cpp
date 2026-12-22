@@ -245,14 +245,14 @@ PSOut main(PSIn i)
 	float du = f * D;                                   // game units below the surface where the eye meets the wall
 	// (TTWVR-style: distinct bands, so as the head moves the eye sees a different band and reads depth)
 	// (dark like the painted slash around it: the lip is near-black crimson, the pale layer only a hint)
-	float3 edge = float3(0.10, 0.008, 0.007);
+	float3 edge = float3(0.115, 0.009, 0.008);
 	float3 fat = float3(0.22, 0.07, 0.04);
-	float3 muscle = float3(0.24, 0.02, 0.018);
+	float3 muscle = float3(0.27, 0.022, 0.02);
 	float3 wc = lerp(edge, fat, smoothstep(0.12, 0.25, du));
 	wc = lerp(wc, muscle, smoothstep(0.42, 0.6, du));
 	// deeper in: a darker wine red, then a deep crimson at the bottom (red, not black, so it stays visible)
-	float3 deep = float3(0.26, 0.022, 0.04);
-	float3 bottom = float3(0.15, 0.008, 0.025);
+	float3 deep = float3(0.29, 0.024, 0.044);
+	float3 bottom = float3(0.17, 0.009, 0.028);
 	wc = lerp(wc, deep, smoothstep(1.0, 2.2, du));
 	wc = lerp(wc, bottom, smoothstep(2.5, 5.0, du));
 	// a fine wet streaking down the walls so they don't read as one smooth colour

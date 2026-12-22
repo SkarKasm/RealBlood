@@ -56,9 +56,13 @@ namespace RB::Bodies
 			int           voxelBodies = 8;         // most bodies voxelised at once       // debug: write the first wounded body pieces + the real hit for the offline voxel gore tool
 			float         dropScale = 1.0f;       // size of the drawn drops
 			// colour of the drawn drops (their effect shader is unlit, so it is set dark to sit with the lit wounds)
-			float         dropR = 0.22f, dropG = 0.015f, dropB = 0.012f;
+			float         dropR = 0.26f, dropG = 0.017f, dropB = 0.013f;
 			float         dropBrightness = 1.0f;  // multiplies the drop colour
 			float         dropBudgetMs = 3.0f;    // most time a frame spends moving drops; the rest wait for the next frame
+			bool          runBeads = true;        // a small 3D bead of blood rides the head of each run down the skin
+			std::uint32_t maxRunBeads = 48;       // beads drawn at once, all bodies
+			std::uint32_t runBeadsPerWound = 4;
+			float         runBeadScale = 0.5f;    // bead size against a flying drop
 			bool          moveStuckArrows = true; // move each stuck arrow so it goes in where it really struck (where its wound is)
 			float         maxArrowMove = 40.f;    // farther than this, something is off: the arrow is left where the game put it
 			bool          woundDepth = true;      // cuts and punctures get depth (their own normal map)
@@ -112,6 +116,10 @@ namespace RB::Bodies
 					else if (k == "fDropGreen") s.dropG = std::stof(v);
 					else if (k == "fDropBlue") s.dropB = std::stof(v);
 					else if (k == "fDropBudgetMs") s.dropBudgetMs = std::stof(v);
+					else if (k == "bRunBeads") s.runBeads = std::stoi(v) != 0;
+					else if (k == "uMaxRunBeads") s.maxRunBeads = std::stoul(v);
+					else if (k == "uRunBeadsPerWound") s.runBeadsPerWound = std::stoul(v);
+					else if (k == "fRunBeadScale") s.runBeadScale = std::stof(v);
 					else if (k == "bMoveStuckArrows") s.moveStuckArrows = std::stoi(v) != 0;
 					else if (k == "fMaxArrowMove") s.maxArrowMove = std::stof(v);
 					else if (k == "bWoundDepth") s.woundDepth = std::stoi(v) != 0;
@@ -223,6 +231,14 @@ namespace RB::Bodies
 			std::vector<DepthFeat>                    depth;
 			float                                     depthT = 0.f;
 			std::vector<std::uint32_t>                partTri;   // first triangle of each skin partition (+ end), empty if unknown
+			// 3D beads riding the runs (key: wound index << 8 | run index); killed with the body
+			struct Beads
+			{
+				std::unordered_map<std::uint32_t, RE::NiPointer<RE::BSTempEffectParticle>> fx;
+				void Kill(std::uint32_t a_key);
+				void KillAll();
+				~Beads() { KillAll(); }
+			} beads;
 			~Body();
 		};
 
@@ -743,7 +759,7 @@ namespace RB::Bodies
 		// colour is blood and whose transparency is a mask in the piece's own UV space. Nothing shows
 		// until a wound or a run clears the mask; then the blood is simply there, glued to the skin.
 		constexpr int kSheetN = 1024;
-		constexpr std::uint8_t kBloodR = 26, kBloodG = 1, kBloodB = 1;      // Sanguine Symphony ground blood colour
+		constexpr std::uint8_t kBloodR = 31, kBloodG = 1, kBloodB = 1;      // Sanguine Symphony ground blood colour (26), a touch brighter
 		constexpr std::uint8_t kCoreR = kBloodR, kCoreG = kBloodG, kCoreB = kBloodB;   // cut = same blood as its runs
 		std::array<bool, 48> g_slotUsed{};
 
@@ -1879,6 +1895,90 @@ namespace RB::Bodies
 				return RE::BSVisit::BSVisitControl::kContinue;
 			});
 		}
+
+		std::uint32_t g_beadCount = 0;   // beads alive, all bodies
+		void KillFx(RE::NiPointer<RE::BSTempEffectParticle>& a_fx)
+		{
+			if (a_fx) { a_fx->lifetime = 0.f; a_fx->age = 1.f; a_fx.reset(); }
+		}
+		void Body::Beads::Kill(std::uint32_t a_key)
+		{
+			auto it = fx.find(a_key);
+			if (it == fx.end()) return;
+			KillFx(it->second);
+			fx.erase(it);
+			if (g_beadCount) --g_beadCount;
+		}
+		void Body::Beads::KillAll()
+		{
+			for (auto& [k, f] : fx) { KillFx(f); if (g_beadCount) --g_beadCount; }
+			fx.clear();
+		}
+
+		// every frame: a bead of blood at the head of each running run (the first few of each wound), glued to
+		// the skin through its triangle and pushed out a hair along the skin's normal, nose pointing down the
+		// skin the way the blood falls
+		void UpdateBeads(Body& b, bool a_attached)
+		{
+			auto* pc = RE::PlayerCharacter::GetSingleton();
+			auto* cell = pc ? pc->GetParentCell() : nullptr;
+			if (!s.runBeads || !s.drawDrops || !a_attached || !cell || b.wounds.empty()) { b.beads.KillAll(); return; }
+			if (!PoseBones(b)) return;
+			for (std::size_t wi = 0; wi < b.wounds.size() && wi < 256; ++wi) {
+				std::uint32_t used = 0;
+				auto& runs = b.wounds[wi].runs;
+				for (std::size_t ri = 0; ri < runs.size() && ri < 256; ++ri) {
+					const std::uint32_t key = std::uint32_t(wi << 8 | ri);
+					auto& r = runs[ri];
+					const bool want = r.alive && r.tri >= 0 && r.pts.size() >= 2 && used < s.runBeadsPerWound;
+					if (!want) { b.beads.Kill(key); continue; }
+					auto it = b.beads.fx.find(key);
+					if (it == b.beads.fx.end() && g_beadCount >= s.maxRunBeads) continue;
+					++used;
+					PoseTri(b, r.tri);
+					const auto i0 = b.mesh.idx[r.tri * 3], i1 = b.mesh.idx[r.tri * 3 + 1], i2 = b.mesh.idx[r.tri * 3 + 2];
+					V3 n = cross(b.mesh.pos[i1] - b.mesh.pos[i0], b.mesh.pos[i2] - b.mesh.pos[i0]);
+					if (len(n) < 1e-6f) continue;
+					n = norm(n);
+					if (dot(n, b.mesh.nrm[i0] + b.mesh.nrm[i1] + b.mesh.nrm[i2]) < 0.f) n = n * -1.f;
+					V3 f = V3{ 0, 0, -1 } - n * -n.z;   // down, along the skin
+					if (len(f) < 0.05f) f = norm(cross(n, std::fabs(n.x) < 0.9f ? V3{ 1, 0, 0 } : V3{ 0, 1, 0 }));
+					else f = norm(f);
+					const V3 x = norm(cross(f, n));
+					const V3 z = cross(x, f);
+					const float scale = std::clamp(r.width * 0.6f, 0.4f, 1.f) * s.runBeadScale * s.dropScale;
+					const V3 at = b.mesh.Point(r.tri, r.bary) + n * (0.25f * scale);
+					RE::NiMatrix3 m;
+					m.entry[0][0] = x.x; m.entry[0][1] = f.x; m.entry[0][2] = z.x;
+					m.entry[1][0] = x.y; m.entry[1][1] = f.y; m.entry[1][2] = z.y;
+					m.entry[2][0] = x.z; m.entry[2][1] = f.z; m.entry[2][2] = z.z;
+					if (it != b.beads.fx.end() && it->second && it->second->age > it->second->lifetime - 1.f) {
+						b.beads.Kill(key);   // its effect is about to run out: a fresh one in its place
+						it = b.beads.fx.end();
+					}
+					if (it == b.beads.fx.end()) {
+						RE::NiPointer<RE::BSTempEffectParticle> fx(RE::BSTempEffectParticle::Spawn(cell, 20.f, "RealBlood\\drop.nif", m, N3(at), scale, 7, nullptr));
+						if (!fx) continue;
+						it = b.beads.fx.emplace(key, fx).first;
+						++g_beadCount;
+					}
+					auto* obj = it->second ? it->second->particleObject.get() : nullptr;
+					if (!obj) continue;
+					TintDrop(obj);
+					// a bead: a little longer than it is wide, flattened against the skin
+					RE::NiMatrix3 ms = m;
+					for (int k = 0; k < 3; ++k) { ms.entry[k][0] *= 0.85f; ms.entry[k][1] *= 1.3f; ms.entry[k][2] *= 0.6f; }
+					RE::NiTransform w;
+					w.rotate = ms;
+					w.translate = N3(at);
+					w.scale = scale;
+					obj->local = obj->parent ? obj->parent->world.Invert() * w : w;
+					obj->GetFlags().reset(RE::NiAVObject::Flag::kHidden);
+					RE::NiUpdateData ud{};
+					obj->Update(ud);
+				}
+			}
+		}
 		std::vector<Drop> g_drops;
 
 		void PaintSplat(Body& b, std::int32_t tri, const V3& bc, const V3& vel, float r)
@@ -2204,7 +2304,7 @@ namespace RB::Bodies
 				m.entry[0][0] = x.x; m.entry[0][1] = f.x; m.entry[0][2] = z.x;
 				m.entry[1][0] = x.y; m.entry[1][1] = f.y; m.entry[1][2] = z.y;
 				m.entry[2][0] = x.z; m.entry[2][1] = f.z; m.entry[2][2] = z.z;
-				const float scale = std::clamp(d.r * 2.6f, 0.8f, 1.9f) * s.dropScale;
+				const float scale = std::clamp(d.r * 2.0f, 0.6f, 1.4f) * s.dropScale;
 				if (!d.fx && shown < 160) {
 					d.fx.reset(RE::BSTempEffectParticle::Spawn(cell2, 6.f, "RealBlood\\drop.nif", m, RE::NiPoint3{ d.p.x, d.p.y, d.p.z }, scale, 7, nullptr));
 				}
@@ -2330,7 +2430,8 @@ namespace RB::Bodies
 
 		// per actor: when it last got a wound (any source), so the fallbacks don't double up
 		std::unordered_map<std::uint32_t, double> g_actorWoundTime;
-		struct LastWound { RE::BSTriShape* geom; std::int32_t tri; V3 bc; double t; };
+		struct LastWound { RE::BSTriShape* geom; std::int32_t tri; V3 bc; double t; std::uint64_t serial = 0; };
+		std::uint64_t g_woundSerial = 0;
 		std::unordered_map<std::uint32_t, LastWound> g_actorLastWound;
 
 		// A wound at a world point on one skinned piece: cut along cutAxis (H = cut length / 0.54), dir = the
@@ -2454,7 +2555,7 @@ namespace RB::Bodies
 			if (auto* root = Root(tri))
 				if (auto* ref = root->GetUserData()) {
 					g_actorWoundTime[ref->GetFormID()] = g_time;
-					g_actorLastWound[ref->GetFormID()] = { tri, bt, bb, g_time };
+					g_actorLastWound[ref->GetFormID()] = { tri, bt, bb, g_time, ++g_woundSerial };
 				}
 			Dbg("wound on '{}' tri {} (hit {:.1f} units off the mesh), decal width {:.1f} -> {} runs{}", tri->name.c_str(), bt,
 				std::sqrt(best), width, b.wounds.back().runs.size(), heavy ? " (heavy)" : "");
@@ -3977,8 +4078,12 @@ namespace RB::Bodies
 				}
 				if (lh.ranged) {
 					// an arrow or bolt: a hole where it went in
-					auto lw = g_actorLastWound.find(victim->GetFormID());
-					if (lw == g_actorLastWound.end() || g_time - lw->second.t > 0.6) {
+					// every arrow gets its own wound: two arrows close together used to share the first one's hole
+					// (repeat hit events from one arrow are already dropped above, and BladeWound keeps one wound
+					// per spot per 0.4 s)
+					const std::uint64_t woundBefore = [&] { auto w0 = g_actorLastWound.find(victim->GetFormID()); return w0 == g_actorLastWound.end() ? std::uint64_t(0) : w0->second.serial; }();
+					auto lw = g_actorLastWound.end();
+					{
 						V3 dir{}, at{};
 						float gap = 99.f;
 						bool ok = false;
@@ -4008,9 +4113,15 @@ namespace RB::Bodies
 							Dbg("arrow: no impact and no arrow found - aimed from the shooter's eyes at the middle of the body ({})", ok ? "found" : "not found");
 						}
 						if (ok) BladeWound(victim, at, dir * 400.f, false, false, gap + 3.f, "arrow");
+						else Dbg("arrow: no body surface found for the wound - no blood from this arrow");
 						lw = g_actorLastWound.find(victim->GetFormID());
+						// a wound from this arrow (made just now), not an older one from another hit
+						if (lw != g_actorLastWound.end() && lw->second.serial == woundBefore) {
+							Dbg("arrow: no new wound made (heavy armour, or the same spot as a wound a moment ago)");
+							lw = g_actorLastWound.end();
+						}
 					}
-					if (lw != g_actorLastWound.end() && g_time - lw->second.t <= 0.8) {
+					if (lw != g_actorLastWound.end()) {
 						auto it = g_bodies.find(lw->second.geom);
 						if (it != g_bodies.end()) {
 							Rng rr; rr.s = std::uint32_t(g_frame * 2246822519u) | 1u;
@@ -4784,6 +4895,7 @@ namespace RB::Bodies
 					}
 				}
 			}
+			UpdateBeads(b, attached);
 			g_prof.Mark("runs");
 			if (b.sheet) {
 				SyncDynamic(b);
