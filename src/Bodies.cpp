@@ -13,6 +13,7 @@
 #include "WoundShader.h"
 
 #include <chrono>
+#include <xmmintrin.h>
 #include <deque>
 #include <fstream>
 #include <memory>
@@ -310,23 +311,44 @@ namespace RB::Bodies
 				b.M[i] = bn->world * sd->boneData[i].skinToBone;
 			}
 			const auto nv = b.rest.size();
+			// (every wounded piece is posed several times a second: the matrices as columns, so SSE does a vertex at once)
+			struct Cols { __m128 c0, c1, c2, t, s; };
+			thread_local std::vector<Cols> cols;
+			cols.resize(b.nBones);
+			for (std::uint32_t i = 0; i < b.nBones; ++i) {
+				const auto& M = b.M[i];
+				const auto& e = M.rotate.entry;
+				cols[i] = { _mm_setr_ps(e[0][0], e[1][0], e[2][0], 0.f), _mm_setr_ps(e[0][1], e[1][1], e[2][1], 0.f),
+					_mm_setr_ps(e[0][2], e[1][2], e[2][2], 0.f), _mm_setr_ps(M.translate.x, M.translate.y, M.translate.z, 0.f), _mm_set1_ps(M.scale) };
+			}
 			for (std::size_t v = 0; v < nv; ++v) {
-				RE::NiPoint3 p{}, n{};
-				const RE::NiPoint3 r = N3(b.rest[v]), rn = N3(b.restN[v]);
+				const V3 &r = b.rest[v], &rn = b.restN[v];
+				const __m128 rx = _mm_set1_ps(r.x), ry = _mm_set1_ps(r.y), rz = _mm_set1_ps(r.z);
+				const __m128 nx = _mm_set1_ps(rn.x), ny = _mm_set1_ps(rn.y), nz = _mm_set1_ps(rn.z);
+				__m128 p = _mm_setzero_ps(), n = _mm_setzero_ps();
 				for (int k = 0; k < 4; ++k) {
 					const float wk = b.w[v][k];
 					if (wk <= 0.f) continue;
-					const auto& M = b.M[b.bone[v][k]];
-					p += (M * r) * wk;
-					n += (M.rotate * rn) * wk;
+					const auto& C = cols[b.bone[v][k]];
+					const __m128 w = _mm_set1_ps(wk);
+					const __m128 rp = _mm_add_ps(_mm_add_ps(_mm_mul_ps(C.c0, rx), _mm_mul_ps(C.c1, ry)), _mm_mul_ps(C.c2, rz));
+					const __m128 rq = _mm_add_ps(_mm_add_ps(_mm_mul_ps(C.c0, nx), _mm_mul_ps(C.c1, ny)), _mm_mul_ps(C.c2, nz));
+					p = _mm_add_ps(p, _mm_mul_ps(_mm_add_ps(_mm_mul_ps(rp, C.s), C.t), w));
+					n = _mm_add_ps(n, _mm_mul_ps(rq, w));
 				}
-				b.mesh.pos[v] = P3(p);
-				b.mesh.nrm[v] = P3(n);
+				alignas(16) float a[4], c[4];
+				_mm_store_ps(a, p);
+				_mm_store_ps(c, n);
+				b.mesh.pos[v] = { a[0], a[1], a[2] };
+				b.mesh.nrm[v] = { c[0], c[1], c[2] };
 			}
 			b.poseFrame = g_frame;
 			b.poseOK = true;
 			return true;
 		}
+
+		bool PoseBones(Body& b);
+		void PoseTri(Body& b, std::int32_t tri);
 
 		// Reads the skin partition. Bone indices in the vertex data may be global or partition-local:
 		// pick the reading that keeps the mesh's edge lengths closest to the rest pose.
@@ -505,12 +527,15 @@ namespace RB::Bodies
 				b.mesh.idx = cands[ci].tris;
 				b.bone = cands[ci].bone;
 				b.w = cands[ci].w;
-				if (!Pose(b)) continue;
+				// (only the triangles looked at are posed. A full Pose here did nothing after the first candidate: one pose
+				// a frame, so every later candidate was judged on the first one's positions)
+				if (!PoseBones(b)) continue;
 				double err = 0, tot = 0;
 				std::size_t edgesAll = 0, edgesKept = 0;
 				const auto nt = b.mesh.idx.size() / 3;
 				const auto step = std::max<std::size_t>(1, nt / 600);
-				for (std::size_t t = 0; t < nt; t += step)
+				for (std::size_t t = 0; t < nt; t += step) {
+					PoseTri(b, std::int32_t(t));
 					for (int e = 0; e < 3; ++e) {
 						const auto a = b.mesh.idx[t * 3 + e], c = b.mesh.idx[t * 3 + (e + 1) % 3];
 						const double l0 = len(b.rest[a] - b.rest[c]), l1 = len(b.mesh.pos[a] - b.mesh.pos[c]);
@@ -520,6 +545,7 @@ namespace RB::Bodies
 						++edgesKept;
 						err += std::fabs(l1 - l0); tot += l0;
 					}
+				}
 				double rel = tot > 0 ? err / tot : 1e30;
 				if (stumpPiece && edgesKept * 5 < edgesAll) rel = 1e30;   // nearly all collapsed: no way to tell
 				if (stumpPiece && rel < 1e29) rel *= 0.5;               // (and the rest bends a lot near the cut)
@@ -552,6 +578,7 @@ namespace RB::Bodies
 				if (sum <= 1e-6f) wv = { 1.f, 0.f, 0.f, 0.f };
 				else for (auto& x : wv) x /= sum;
 			}
+			b.poseFrame = ~0ull;
 			Pose(b);
 			Dbg("body '{}': {} verts, {} tris, {} bones, {} partitions, {} precision, using '{}' ({:.1f}% edge error)",
 				g->name.c_str(), nv, b.mesh.idx.size() / 3, b.nBones, sp->numPartitions, full ? "full" : "half", cands[bi].name, best * 100.0);
@@ -579,14 +606,17 @@ namespace RB::Bodies
 				const auto stepT = std::max<std::size_t>(1, nt / 1500);
 				double bestScore = 1e30; std::uint32_t bestOff = oT;
 				for (auto o : offs) {
-					std::vector<std::array<float, 2>> uv(nv);
-					std::uint32_t inRange = 0, counted = 0;
-					for (std::uint32_t v = 0; v < nv; ++v) {
+					auto uvAt = [&](std::uint32_t v) {
 						const auto* t = reinterpret_cast<const std::uint16_t*>(raw + std::size_t(v) * stride + o);
-						uv[v] = { Half(t[0]), Half(t[1]) };
+						return std::array<float, 2>{ Half(t[0]), Half(t[1]) };
+					};
+					std::uint32_t inRange = 0, counted = 0;
+					// (a couple of thousand vertices are enough of a vote)
+					for (std::uint32_t v = 0; v < nv; v += std::max<std::uint32_t>(1, nv / 2000)) {
 						if (badV[v]) continue;   // vertices whose data was garbage don't vote
+						const auto q = uvAt(v);
 						++counted;
-						if (std::isfinite(uv[v][0]) && std::isfinite(uv[v][1]) && uv[v][0] > -4.f && uv[v][0] < 5.f && uv[v][1] > -4.f && uv[v][1] < 5.f) ++inRange;
+						if (std::isfinite(q[0]) && std::isfinite(q[1]) && q[0] > -4.f && q[0] < 5.f && q[1] > -4.f && q[1] < 5.f) ++inRange;
 					}
 					if (false) Dbg("body '{}': uv slot +{}: {} of {} in range", g->name.c_str(), o, inRange, counted);
 					if (inRange < counted * 0.85) continue;
@@ -598,8 +628,9 @@ namespace RB::Bodies
 						const float a3 = len(cross(b.rest[i1] - b.rest[i0], b.rest[i2] - b.rest[i0]));
 						if (!(a3 > 1e-6f)) continue;
 						++tried;
-						const float u1 = uv[i1][0] - uv[i0][0], v1 = uv[i1][1] - uv[i0][1];
-						const float u2 = uv[i2][0] - uv[i0][0], v2 = uv[i2][1] - uv[i0][1];
+						const auto t0 = uvAt(i0), t1 = uvAt(i1), t2 = uvAt(i2);
+						const float u1 = t1[0] - t0[0], v1 = t1[1] - t0[1];
+						const float u2 = t2[0] - t0[0], v2 = t2[1] - t0[1];
 						const float a2 = std::fabs(u1 * v2 - u2 * v1);
 						if (a2 > 1e-12f) lk.push_back(0.5 * std::log(double(a3) / a2));
 					}
@@ -625,6 +656,7 @@ namespace RB::Bodies
 
 			// weld by rest position
 			std::unordered_map<std::uint64_t, std::uint32_t> weld;
+			weld.reserve(nv);
 			b.mesh.weld.resize(nv);
 			for (std::uint32_t v = 0; v < nv; ++v) {
 				auto q = [](float x) { return std::uint64_t(std::int64_t(std::lround(x * 200.f)) & 0x1FFFFF); };
@@ -1514,12 +1546,31 @@ namespace RB::Bodies
 				return;
 			}
 			++b.stat[0];
-			for (int y = y0; y <= y1; ++y)
-				for (int x = x0; x <= x1; ++x) {
+			// (in blocks of 16x16 texels: a block too far from the cut is skipped whole, and in the others only the segments
+			// that can be the nearest somewhere in the block are measured. Same picture, a fraction of the work)
+			std::vector<std::size_t> close;
+			std::vector<float>       segD(n);
+			constexpr float kHalf = 10.7f;   // a block's middle to its farthest texel
+			for (int ty = y0; ty <= y1; ty += 16) for (int tx = x0; tx <= x1; tx += 16) {
+			const float mx = tx + 8.f, my = ty + 8.f;
+			float dmin = 1e30f;
+			for (std::size_t i = 0; i + 1 < n; ++i) {
+				const float ex = X[i + 1] - X[i], ey = Y[i + 1] - Y[i], el2 = ex * ex + ey * ey;
+				const float rx = mx - X[i], ry = my - Y[i];
+				const float t = el2 > 1e-6f ? std::clamp((rx * ex + ry * ey) / el2, 0.f, 1.f) : 0.f;
+				segD[i] = std::hypot(rx - ex * t, ry - ey * t);
+				dmin = std::min(dmin, segD[i]);
+			}
+			if (dmin > rmax + kHalf) continue;
+			close.clear();
+			for (std::size_t i = 0; i + 1 < n; ++i)
+				if (segD[i] <= dmin + 2.f * kHalf) close.push_back(i);
+			for (int y = ty; y <= std::min(ty + 15, y1); ++y)
+				for (int x = tx; x <= std::min(tx + 15, x1); ++x) {
 					const float px = x + 0.5f, py = y + 0.5f;
 					float bd2 = 1e30f, bdx = 0.f, bdy = 0.f, bside = 0.f, bt = 0.f;
 					std::size_t bs = 0;
-					for (std::size_t i = 0; i + 1 < n; ++i) {
+					for (const std::size_t i : close) {
 						const float ex = X[i + 1] - X[i], ey = Y[i + 1] - Y[i], el2 = ex * ex + ey * ey;
 						const float rx = px - X[i], ry = py - Y[i];
 						const float t = el2 > 1e-6f ? std::clamp((rx * ex + ry * ey) / el2, 0.f, 1.f) : 0.f;
@@ -1533,6 +1584,7 @@ namespace RB::Bodies
 					const float along = S[bs] + (S[bs + 1] - S[bs]) * bt;
 					ShadeCut(*sh, x, y, d, bdx, bdy, bside, rs0, wh, along);
 				}
+			}
 			sh->dx0 = std::min(sh->dx0, x0); sh->dy0 = std::min(sh->dy0, y0);
 			sh->dx1 = std::max(sh->dx1, x1); sh->dy1 = std::max(sh->dy1, y1);
 			Dbg("cut on '{}': one gash of {} points, {:.0f} texels long", b.geom->name.c_str(), n, S.back());
@@ -1889,6 +1941,94 @@ namespace RB::Bodies
 			return id >= 0x848 && id <= 0x84B;
 		}
 
+		// ---- finished mesh reads, kept after their body is put aside: the same body or armour was read again and again
+		// in a long fight (up to 13 ms each time). By skin partition, which people wearing the same mesh can share.
+		// Not for FaceGen heads (their positions are their own).
+		struct ReadMesh
+		{
+			RE::NiPointer<RE::NiSkinPartition>        part;   // held, so its address can't come back as another mesh
+			const void*                               raw = nullptr;
+			std::uint64_t                             hash = 0;
+			std::uint32_t                             nBones = 0;
+			std::vector<V3>                           rest, restN;
+			std::vector<std::array<std::uint16_t, 4>> bone;
+			std::vector<std::array<float, 4>>         w;
+			std::vector<std::array<float, 2>>         uv;
+			bool                                      uvOK = false;
+			std::vector<std::uint32_t>                partTri, idx, weld;
+			std::vector<std::array<std::int32_t, 3>>  adj;
+			Body::Grid                                restGrid;
+			float                                     used = 0.f;
+		};
+		std::unordered_map<const void*, ReadMesh> g_reads;
+		constexpr std::size_t kMaxReads = 40, kMaxReadVerts = 300000;
+
+		// the partition this piece is read from, and a check of its vertices (a body morph can rewrite them in place)
+		RE::NiSkinPartition* ReadSource(const Body& b, const void*& raw, std::uint64_t& hash)
+		{
+			auto* si = b.geom && !b.geom->AsDynamicTriShape() ? b.geom->GetGeometryRuntimeData().skinInstance.get() : nullptr;
+			auto* sp = si && si->skinData ? si->skinPartition.get() : nullptr;
+			if (!sp || sp->numPartitions == 0) return nullptr;
+			auto& p0 = sp->partitions.data()[0];
+			if (!p0.buffData || !p0.buffData->rawVertexData) return nullptr;
+			const std::size_t stride = std::size_t(*reinterpret_cast<const std::uint64_t*>(&p0.vertexDesc) & 0xF) * 4;
+			if (stride < 8) return nullptr;
+			raw = p0.buffData->rawVertexData;
+			hash = 1469598103934665603ull ^ sp->vertexCount;
+			const auto step = std::max<std::uint32_t>(1, sp->vertexCount / 512);
+			for (std::uint32_t v = 0; v < sp->vertexCount; v += step) {
+				std::uint64_t q;
+				std::memcpy(&q, static_cast<const std::uint8_t*>(raw) + v * stride, 8);
+				hash = (hash ^ q) * 1099511628211ull;
+			}
+			return sp;
+		}
+		bool RecallRead(Body& b)
+		{
+			const void* raw = nullptr;
+			std::uint64_t hash = 0;
+			auto* sp = ReadSource(b, raw, hash);
+			auto it = sp ? g_reads.find(sp) : g_reads.end();
+			if (it == g_reads.end()) return false;
+			auto& r = it->second;
+			if (r.raw != raw || r.hash != hash || r.nBones != b.geom->GetGeometryRuntimeData().skinInstance->skinData->bones) { g_reads.erase(it); return false; }
+			b.nBones = r.nBones;
+			b.rest = r.rest; b.restN = r.restN; b.bone = r.bone; b.w = r.w; b.uv = r.uv; b.uvOK = r.uvOK;
+			b.partTri = r.partTri; b.mesh.idx = r.idx; b.mesh.weld = r.weld; b.mesh.adj = r.adj; b.restGrid = r.restGrid;
+			b.mesh.pos.resize(b.rest.size());
+			b.mesh.nrm.resize(b.rest.size());
+			r.used = g_time;
+			return Pose(b);
+		}
+		void KeepRead(const Body& b)
+		{
+			ReadMesh r;
+			auto* sp = ReadSource(b, r.raw, r.hash);
+			if (!sp || b.rest.size() > kMaxReadVerts / 4) return;
+			std::size_t verts = b.rest.size();
+			for (auto& [k, x] : g_reads) verts += x.rest.size();
+			while (!g_reads.empty() && (g_reads.size() >= kMaxReads || verts > kMaxReadVerts)) {
+				auto old = std::min_element(g_reads.begin(), g_reads.end(), [](auto& x, auto& y) { return x.second.used < y.second.used; });
+				verts -= old->second.rest.size();
+				g_reads.erase(old);
+			}
+			r.part = RE::NiPointer<RE::NiSkinPartition>(sp);
+			r.nBones = b.nBones;
+			r.rest = b.rest; r.restN = b.restN; r.bone = b.bone; r.w = b.w; r.uv = b.uv; r.uvOK = b.uvOK;
+			r.partTri = b.partTri; r.idx = b.mesh.idx; r.weld = b.mesh.weld; r.adj = b.mesh.adj;
+			r.used = g_time;
+			g_reads.insert_or_assign(sp, std::move(r));
+		}
+		// a body about to go: its rest grid (built for the drops) is worth keeping with its read
+		void KeepRestGrid(Body& b)
+		{
+			if (b.restGrid.start.empty()) return;
+			auto* si = b.geom ? b.geom->GetGeometryRuntimeData().skinInstance.get() : nullptr;
+			auto it = si ? g_reads.find(si->skinPartition.get()) : g_reads.end();
+			if (it != g_reads.end() && it->second.restGrid.start.empty() && it->second.idx.size() == b.mesh.idx.size())
+				it->second.restGrid = std::move(b.restGrid);
+		}
+
 		// a_stump: a dismemberment mod's stump piece. Those get room past uMaxBodies (the body pieces already
 		// bleeding at a fight fill it, and then no stump took a ring), and a failed reading is tried again later
 		// (a stump piece can be read the moment it appears, before its bones have settled)
@@ -1922,9 +2062,11 @@ namespace RB::Bodies
 			b->geom = RE::NiPointer<RE::BSTriShape>(tri);
 			b->rng.s = 0x9E3779B1u ^ std::uint32_t(reinterpret_cast<std::uintptr_t>(tri));
 			const auto tb0 = std::chrono::steady_clock::now();
-			const bool built = Build(*b);
+			const bool recalled = RecallRead(*b);
+			const bool built = recalled || Build(*b);
+			if (built && !recalled) KeepRead(*b);
 			if (const double bms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb0).count(); bms > 2.0)
-				spdlog::info("perf: reading '{}' took {:.1f} ms ({} vertices)", tri->name.c_str(), bms, b->rest.size());
+				spdlog::info("perf: reading '{}' took {:.1f} ms ({} vertices{})", tri->name.c_str(), bms, b->rest.size(), recalled ? ", remembered" : "");
 			if (!built) {
 				g_getBodyWhy = "its skin data could not be read";
 				if (a_stump) {
@@ -2031,6 +2173,33 @@ namespace RB::Bodies
 			return true;
 		}
 
+		// ---- the visible skinned pieces a drop or a blade can meet, listed once a frame for each person: every step of
+		// every drop walked everybody's whole scene graph. Emptied at the start and end of each Update.
+		struct Piece { RE::NiPointer<RE::BSTriShape> t; int feat; };
+		std::unordered_map<const RE::NiAVObject*, std::vector<Piece>> g_pieces;
+		const std::vector<Piece>& PiecesOf(RE::NiAVObject* root)
+		{
+			auto [it, fresh] = g_pieces.try_emplace(root);
+			if (!fresh) return it->second;
+			auto& out = it->second;
+			RE::BSVisit::TraverseScenegraphGeometries(root, [&](RE::BSGeometry* g) {
+				auto* t = g ? g->AsTriShape() : nullptr;
+				if (!t || !t->GetGeometryRuntimeData().skinInstance)
+					return RE::BSVisit::BSVisitControl::kContinue;
+				const std::string_view nm = t->name.c_str() ? t->name.c_str() : "";
+				if (nm == "RealBlood Sheet" || nm == "RealBlood Wound" || nm.find("[Ovl") != std::string_view::npos || nm.find("[SOvl") != std::string_view::npos)
+					return RE::BSVisit::BSVisitControl::kContinue;
+				const int feat = FeatureOf(t);
+				if (feat == 6 || feat == 16 || feat < 0)
+					return RE::BSVisit::BSVisitControl::kContinue;
+				for (RE::NiAVObject* o = t; o; o = o->parent)
+					if (o->GetFlags().any(RE::NiAVObject::Flag::kHidden) || o->GetAppCulled()) return RE::BSVisit::BSVisitControl::kContinue;
+				out.push_back({ RE::NiPointer<RE::BSTriShape>(t), feat });
+				return RE::BSVisit::BSVisitControl::kContinue;
+			});
+			return out;
+		}
+
 		void PaintStroke(Body& b, const RunPoint& A, const RunPoint& B, float wA, float wB, bool cut);
 
 		void DoMirrors()
@@ -2083,6 +2252,7 @@ namespace RB::Bodies
 			float       shown = 0.f;   // unused
 			RE::NiPointer<RE::BSTempEffectParticle> fx;   // our own drop model (meshes\RealBlood\drop.nif), moved with it
 			bool        tinted = false;
+			float       wait = 0.f;   // time it stood still because the frame's budget was spent: made up when it moves
 		};
 		// the drop model's effect shader draws unlit (full bright whatever the light): give it a dark blood colour.
 		// Absolute values, never scaled from what is there: the material can be shared by every drop.
@@ -2428,25 +2598,28 @@ namespace RB::Bodies
 			if (auto* pl = RE::ProcessLists::GetSingleton())
 				for (auto& h : pl->highActorHandles)
 					if (auto a = h.get()) addActor(a.get());
-			// at most 4 steps a frame (long frames take longer steps): 15 steps a drop on a slow frame made the next slower
-			const int steps = std::clamp(int(std::lround(dt * 60.f)), 1, 4);
-			const float hstep = dt / float(steps);
 			// a time budget: with many drops in the air a slow frame must not make the next one slower still
 			// (drops past the budget just wait for the next frame, starting with the ones that waited this time)
 			using DropClock = std::chrono::steady_clock;
 			const auto dropStart = DropClock::now();
-			const auto budget = std::chrono::duration<double, std::milli>(std::max(0.5, std::min(double(s.dropBudgetMs), FrameLeft())));
+			const auto budget = std::chrono::duration<double, std::milli>(std::max(1.0, std::min(double(s.dropBudgetMs), FrameLeft())));
 			static std::size_t s_dropFirst = 0;
 			const std::size_t nDrops = g_drops.size();
 			bool overBudget = false;
+			const std::size_t first = s_dropFirst;
 			for (std::size_t di = 0; di < nDrops; ++di) {
-				auto& d = g_drops[(s_dropFirst + di) % nDrops];
+				auto& d = g_drops[(first + di) % nDrops];
 				if (!overBudget && di && DropClock::now() - dropStart > budget) {
 					overBudget = true;
-					s_dropFirst = (s_dropFirst + di) % nDrops;
-					Dbg("drops: over the {:.1f} ms budget after {} of {} drops", s.dropBudgetMs, di, nDrops);
+					s_dropFirst = (first + di) % nDrops;
+					Dbg("drops: over the {:.1f} ms budget after {} of {} drops", budget.count(), di, nDrops);
 				}
-				if (overBudget) continue;
+				if (overBudget) { d.wait += dt; continue; }
+				// at most 4 steps a frame (long frames take longer steps): 15 steps a drop on a slow frame made the next slower
+				const float ddt = std::max(dt, std::min(dt + d.wait, 0.1f));
+				d.wait = 0.f;
+				const int steps = std::clamp(int(std::lround(ddt * 60.f)), 1, 4);
+				const float hstep = ddt / float(steps);
 				for (int k = 0; k < steps && d.age >= 0.f; ++k) {
 					const V3 a = d.p;
 					d.v.z -= 686.6019f * hstep;
@@ -2455,26 +2628,17 @@ namespace RB::Bodies
 					bool hit = false;
 					for (auto& root : roots) {
 						if (hit) break;
-						RE::BSVisit::TraverseScenegraphGeometries(root.get(), [&](RE::BSGeometry* g) {
-							auto* t = g ? g->AsTriShape() : nullptr;
-							if (!t || !t->GetGeometryRuntimeData().skinInstance || (t == d.skip && d.age < 0.12f) || d.age < 0.05f)
-								return RE::BSVisit::BSVisitControl::kContinue;
-							{
-								const std::string_view nm = t->name.c_str() ? t->name.c_str() : "";
-								if (nm == "RealBlood Sheet" || nm == "RealBlood Wound" || nm.find("[Ovl") != std::string_view::npos || nm.find("[SOvl") != std::string_view::npos)
-									return RE::BSVisit::BSVisitControl::kContinue;
-							}
-							const int feat = FeatureOf(t);
-							if (feat == 6 || feat == 16 || feat < 0) return RE::BSVisit::BSVisitControl::kContinue;
-							if (len(P3(t->worldBound.center) - e) > t->worldBound.radius + 2.f) return RE::BSVisit::BSVisitControl::kContinue;
-							for (RE::NiAVObject* o = t; o; o = o->parent)
-								if (o->GetFlags().any(RE::NiAVObject::Flag::kHidden) || o->GetAppCulled()) return RE::BSVisit::BSVisitControl::kContinue;
+						if (d.age < 0.05f) break;
+						for (auto& pc : PiecesOf(root.get())) {
+							auto* t = pc.t.get();
+							if (t == d.skip && d.age < 0.12f) continue;
+							if (len(P3(t->worldBound.center) - e) > t->worldBound.radius + 2.f) continue;
 							Body* b = GetBody(t, false, true);
 							// (no full pose per frame: the bones, the drop into the rest pose, and only the struck triangle posed)
-							if (!b || !PoseBones(*b)) return RE::BSVisit::BSVisitControl::kContinue;
+							if (!b || !PoseBones(*b)) continue;
 							std::int32_t tri; V3 bc;
 							NearestRest(*b, WorldToRest(*b, e), std::max(d.r + 0.3f, len(e - a) + 1.f) + 1.f, tri, bc);
-							if (tri < 0) return RE::BSVisit::BSVisitControl::kContinue;
+							if (tri < 0) continue;
 							PoseTri(*b, tri);
 							const V3 q = b->mesh.Point(tri, bc);
 							const float dist = len(q - e);
@@ -2487,10 +2651,9 @@ namespace RB::Bodies
 								b->idle = 0.f;
 								hit = true;
 								Dbg("drop landed on '{}' at {:.0f} units/s", t->name.c_str(), len(d.v));
-								return RE::BSVisit::BSVisitControl::kStop;
+								break;
 							}
-							return RE::BSVisit::BSVisitControl::kContinue;
-						});
+						}
 					}
 					if (hit || d.age > 2.5f) { d.age = -1.f; break; }
 					{
@@ -3741,31 +3904,36 @@ namespace RB::Bodies
 		{
 			RE::BSTriShape* best = nullptr;
 			outDist = maxDist;
-			RE::BSVisit::TraverseScenegraphGeometries(root, [&](RE::BSGeometry* g) {
-				auto* t = g ? g->AsTriShape() : nullptr;
-				if (!t || !t->GetGeometryRuntimeData().skinInstance)
-					return RE::BSVisit::BSVisitControl::kContinue;
-				const std::string_view nm = t->name.c_str() ? t->name.c_str() : "";
-				if (nm == "RealBlood Sheet" || nm == "RealBlood Wound" || nm.find("[Ovl") != std::string_view::npos || nm.find("[SOvl") != std::string_view::npos)
-					return RE::BSVisit::BSVisitControl::kContinue;
-				const int feat = FeatureOf(t);
-				if (feat == 6 || feat == 16 || feat < 0)
-					return RE::BSVisit::BSVisitControl::kContinue;
-				for (RE::NiAVObject* o = t; o; o = o->parent)
-					if (o->GetFlags().any(RE::NiAVObject::Flag::kHidden) || o->GetAppCulled()) return RE::BSVisit::BSVisitControl::kContinue;
-				if (len(P3(t->worldBound.center) - p) > t->worldBound.radius + outDist)
-					return RE::BSVisit::BSVisitControl::kContinue;
+			for (auto& pc : PiecesOf(root)) {
+				auto* t = pc.t.get();
+				if (len(P3(t->worldBound.center) - p) > t->worldBound.radius + outDist) continue;
 				Body* b = GetBody(t);
-				if (!b || !PoseOnce(*b))
-					return RE::BSVisit::BSVisitControl::kContinue;
+				if (!b || !PoseOnce(*b)) continue;
 				std::int32_t tri; V3 bc;
 				const float dd = NearestNear(*b, p, outDist + 1.6f, tri, bc);
 				// clothes win ties with the skin under them (within 1.5 units)
-				const bool clothes = feat != 1 && feat != 4;
+				const bool clothes = pc.feat != 1 && pc.feat != 4;
 				if (tri >= 0 && (dd < outDist - (clothes ? 1.5f : 0.f) || (best == nullptr && dd < outDist))) { outDist = dd; best = t; }
-				return RE::BSVisit::BSVisitControl::kContinue;
-			});
+			}
 			return best;
+		}
+
+		// is anything of this person within maxDist of the point? Through the rest pose, like the drops: no full pose and
+		// no new grid, so it can be asked every frame
+		bool NearBody(RE::NiAVObject* root, const V3& p, float maxDist)
+		{
+			for (auto& pc : PiecesOf(root)) {
+				auto* t = pc.t.get();
+				if (len(P3(t->worldBound.center) - p) > t->worldBound.radius + maxDist) continue;
+				Body* b = GetBody(t);
+				if (!b || !PoseBones(*b)) continue;
+				std::int32_t tri; V3 bc;
+				NearestRest(*b, WorldToRest(*b, p), maxDist, tri, bc);
+				if (tri < 0) continue;
+				PoseTri(*b, tri);
+				if (len(b->mesh.Point(tri, bc) - p) < maxDist) return true;
+			}
+			return false;
 		}
 
 		// a wound across the blade's path: the cut runs along the swing, the blow goes into the body
@@ -4436,6 +4604,7 @@ namespace RB::Bodies
 		struct BladeTrack { V3 tip; float t = -1.f; };
 		std::unordered_map<std::uint32_t, BladeTrack>  g_bladeTrack;
 		std::unordered_map<std::uint64_t, float>       g_bladePairTime;
+		std::unordered_map<std::uint64_t, float>       g_bladePairMiss;   // looked closely and made no wound: rest a moment
 
 		void TrackBlades()
 		{
@@ -4476,18 +4645,28 @@ namespace RB::Bodies
 					const std::uint64_t key = (std::uint64_t(att->GetFormID()) << 32) | vic->GetFormID();
 					auto pt = g_bladePairTime.find(key);
 					if (pt != g_bladePairTime.end() && g_time - pt->second < (kill ? 0.5f : 0.3f)) continue;
+					if (auto ms = g_bladePairMiss.find(key); ms != g_bladePairMiss.end() && g_time >= ms->second && g_time - ms->second < 0.05f) continue;
+					bool looked = false, wounded = false;
 					// along the blade (not the hilt), about every 5 units
 					const int n = std::clamp(int(reach / 5.f), 6, 24);
 					for (int i = 0; i <= n; ++i) {
 						const V3 p = grip + axis * (reach * (0.22f + 0.78f * float(i) / float(n)));
 						if (len(p - vc) > root->worldBound.radius) continue;
+						// (the cheap look first, with some slack: a kill move posed the whole victim every frame, 5 ms)
+						if (!NearBody(root, p, 5.f)) continue;
+						looked = true;
 						float dist;
 						if (!NearestPiece(root, p, 3.f, dist)) continue;
 						if (BladeWound(vic, p, vel, kill || w->GetWeaponType() >= RE::WEAPON_TYPE::kTwoHandSword, IsBladeWeapon(w), 3.f,
 								kill ? "kill move blade" : "blade in body")) {
 							g_bladePairTime[key] = g_time;
+							wounded = true;
 							break;
 						}
+					}
+					if (looked && !wounded) {
+						if (g_bladePairMiss.size() > 256) g_bladePairMiss.clear();
+						g_bladePairMiss[key] = g_time;
 					}
 				}
 			}
@@ -5783,6 +5962,7 @@ namespace RB::Bodies
 		a_dt = std::min(a_dt, 0.25f);
 		std::scoped_lock l(g_lock);
 		g_frameT0 = std::chrono::steady_clock::now();
+		g_pieces.clear();
 		g_prof.Begin();
 		struct ProfEnd { float dt; ~ProfEnd() { g_prof.Mark("bodies"); g_prof.Finish(dt); } } profEnd{ a_dt };
 		if (g_addSimple.address())
@@ -5841,11 +6021,12 @@ namespace RB::Bodies
 			auto elapsed = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count(); };
 			for (std::size_t n = 0; n < want.size() && spent < budget; ++n) {
 				Body& b = *want[(n + turn) % want.size()];
-				// (a pose from the last half second is good enough to lay a splat; a fresh one only when older)
-				if ((!b.poseOK || g_frame - b.poseFrame > 30) && !Pose(b)) continue;
+				if (!PoseBones(b)) continue;
 				std::size_t done = 0;
 				while (done < b.pendingSplats.size()) {
 					const auto& sp = b.pendingSplats[done++];
+					if (sp.tri < 0 || std::size_t(sp.tri) * 3 + 2 >= b.mesh.idx.size()) continue;
+					PoseTri(b, sp.tri);   // (a splat only looks at its own triangle)
 					PaintSplatNow(b, sp.tri, sp.bc, sp.vel, sp.r);
 					spent = elapsed();
 					if (spent > budget) break;
@@ -5874,6 +6055,7 @@ namespace RB::Bodies
 			if (q) {
 				Dbg("body '{}' put aside to make room ({:.0f} s quiet){}", q->geom ? q->geom->name.c_str() : "?", q->idle, q->sheet ? " - its blood layer stays" : "");
 				if (q->sheet && q->geom) g_frozen[q->geom.get()] = Frozen{ q->geom, std::move(q->sheet), g_time };
+				KeepRestGrid(*q);
 				g_bodies.erase(q->geom.get());
 			}
 		}
@@ -5969,6 +6151,7 @@ namespace RB::Bodies
 				Dbg("body '{}' done: {} wounds, {} streak decals{}", b.geom ? b.geom->name.c_str() : "?", b.wounds.size(), b.decals,
 					freeze ? " - its blood layer stays" : "");
 				if (freeze) g_frozen[b.geom.get()] = Frozen{ b.geom, std::move(b.sheet), g_time };
+				KeepRestGrid(b);
 				it = g_bodies.erase(it);
 			} else
 				++it;
@@ -5990,6 +6173,7 @@ namespace RB::Bodies
 		g_prof.Mark("stump retries");
 		StepStumpJobs();
 		g_prof.Mark("stump work");
+		g_pieces.clear();
 		++g_frame;
 	}
 }
