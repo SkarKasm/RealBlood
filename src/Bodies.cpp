@@ -4379,6 +4379,8 @@ namespace RB::Bodies
 		}
 		float                                          g_partNext = 0.f;
 
+		bool IsGorePiece(RE::BSGeometry* g);
+		void SoakStump(RE::Actor* a, const V3& at, const V3& out);
 		void OnStump(RE::Actor* a, RE::BSTriShape* t, int pi, std::uint16_t slot)
 		{
 			Body* b = GetBody(t);
@@ -4425,6 +4427,8 @@ namespace RB::Bodies
 			Gush(*b, best, bc, out, 18, 1.f);
 			if (g_pulses.size() < 64)
 				g_pulses.push_back({ t, best, bc, out, 10, g_time + 0.3f, 0.32f, true });
+			// and the ring of blood round the cut, on the skin and the clothes there
+			SoakStump(a, c, out);
 		}
 
 		// ---- Dismembering Framework / Next-Gen Decapitations don't switch partitions: they shrink the limb's
@@ -4483,13 +4487,55 @@ namespace RB::Bodies
 
 		// the stump bleeds down the body: a heavy wound on the nearest real surface left on the body (or the
 		// clothes over it) at the stump. Collapsed limb triangles (no area) and the gore cap itself are skipped.
-		bool IsGorePiece(RE::BSGeometry* g);
+		// the ring of blood around a stump: every surviving triangle on the rim of the cut (next to the triangles
+		// that collapsed with the lost limb, or on the mesh's own open edge there, like the neck of a body once its
+		// head is gone) is soaked, and runs leave from points spread round the rim
+		int RingStump(Body& b, const V3& at, const V3& out, float radius)
+		{
+			const auto nt = b.mesh.TriCount();
+			if (b.mesh.adj.size() < nt) return 0;
+			auto area2 = [&](std::uint32_t k) {
+				const V3& p0 = b.mesh.pos[b.mesh.idx[k * 3]];
+				return len(cross(b.mesh.pos[b.mesh.idx[k * 3 + 1]] - p0, b.mesh.pos[b.mesh.idx[k * 3 + 2]] - p0));
+			};
+			const V3 ctr{ 1.f / 3, 1.f / 3, 1.f / 3 };
+			std::vector<std::int32_t> rim;
+			for (std::uint32_t k = 0; k < nt && rim.size() < 400; ++k) {
+				if (area2(k) < 0.02f) continue;                                        // collapsed with the limb
+				if (len(b.mesh.Point(std::int32_t(k), ctr) - at) > radius) continue;
+				for (int e = 0; e < 3; ++e) {
+					const int nb = b.mesh.adj[k][e];
+					if (nb < 0 || area2(std::uint32_t(nb)) < 0.02f) { rim.push_back(std::int32_t(k)); break; }
+				}
+			}
+			if (rim.empty()) return 0;
+			// soak the rim: a tight band of blood all the way round (stride keeps big rims cheap)
+			const std::size_t stride = std::max<std::size_t>(1, rim.size() / 120);
+			for (std::size_t i = 0; i < rim.size(); i += stride) {
+				const V3 jit{ (b.rng() - 0.5f) * 14.f, (b.rng() - 0.5f) * 14.f, -10.f };
+				PaintSplat(b, rim[i], ctr, out * -25.f + jit, 1.5f + b.rng() * 0.8f);
+			}
+			// runs from round the rim: up to five wounds spread along it
+			const std::size_t nw = std::min<std::size_t>(5, rim.size());
+			for (std::size_t i = 0; i < nw; ++i) {
+				const std::int32_t t = rim[(i * rim.size()) / nw + std::size_t(b.rng() * float(std::max<std::size_t>(1, rim.size() / nw - 1)))];
+				b.wounds.push_back(MakeWound(t, ctr, 2.2f, true, b.rng));
+				b.emits.emplace_back(b.wounds.back().runs.size());
+				b.woundTime.push_back(b.clock);
+			}
+			b.wantSheet = true;
+			b.idle = 0.f;
+			return int(rim.size());
+		}
+
 		void SoakStump(RE::Actor* a, const V3& at, const V3& out)
 		{
 			auto* root = a ? a->Get3D(false) : nullptr;
 			if (!root) return;
 			struct Hit { Body* b; std::int32_t t; V3 bc; float d2; };
 			std::vector<Hit> hits;
+			// the neck once the head is gone sits a little below the head joint: a wider reach there
+			const float reach = out.z > 0.6f ? 18.f : 14.f;
 			RE::BSVisit::TraverseScenegraphGeometries(root, [&](RE::BSGeometry* g) {
 				auto* t = g ? g->AsTriShape() : nullptr;
 				if (!t || !t->GetGeometryRuntimeData().skinInstance || IsGorePiece(t)) return RE::BSVisit::BSVisitControl::kContinue;
@@ -4500,19 +4546,19 @@ namespace RB::Bodies
 					if (o->GetFlags().any(RE::NiAVObject::Flag::kHidden) || o->GetAppCulled()) return RE::BSVisit::BSVisitControl::kContinue;
 				const int feat = FeatureOf(t);
 				if (feat == 6 || feat == 16 || feat < 0) return RE::BSVisit::BSVisitControl::kContinue;
-				if (len(P3(t->worldBound.center) - at) > t->worldBound.radius + 12.f) return RE::BSVisit::BSVisitControl::kContinue;
+				if (len(P3(t->worldBound.center) - at) > t->worldBound.radius + reach) return RE::BSVisit::BSVisitControl::kContinue;
 				Body* b = GetBody(t);
 				if (!b || !PoseOnce(*b)) return RE::BSVisit::BSVisitControl::kContinue;
 				Body*        best = nullptr;
 				std::int32_t bt = -1;
 				V3           bbc{};
-				float        bd = 8.f * 8.f;
+				float        bd = (reach - 6.f) * (reach - 6.f);
 				const auto ntri = std::int32_t(b->mesh.idx.size() / 3);
 				for (std::int32_t k = 0; k < ntri; ++k) {
 					const V3& p0 = b->mesh.pos[b->mesh.idx[k * 3]];
 					const V3& p1 = b->mesh.pos[b->mesh.idx[k * 3 + 1]];
 					const V3& p2 = b->mesh.pos[b->mesh.idx[k * 3 + 2]];
-					if (len(p0 - at) > 14.f) continue;
+					if (len(p0 - at) > reach) continue;
 					if (len(cross(p1 - p0, p2 - p0)) < 0.02f) continue;   // collapsed with the limb
 					float d2;
 					const V3 bc = ClosestBary(at, p0, p1, p2, d2);
@@ -4525,6 +4571,8 @@ namespace RB::Bodies
 			// every visible piece at the stump bleeds (the skin and the clothes over it), so the runs show
 			for (auto& h : hits) {
 				Body* best = h.b;
+				const int rim = RingStump(*best, at, out, reach);
+				Dbg("stump: blood ring round the cut on '{}' ({} rim triangles)", best->geom->name.c_str(), rim);
 				for (int k = 0; k < 6; ++k)
 					PaintSplat(*best, h.t, h.bc, out * -60.f + V3{ (best->rng() - 0.5f) * 30.f, (best->rng() - 0.5f) * 30.f, -20.f }, 2.4f);
 				best->wounds.push_back(MakeWound(h.t, h.bc, 2.6f, true, best->rng));
