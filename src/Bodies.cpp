@@ -1245,52 +1245,55 @@ namespace RB::Bodies
 		// along the cut this is (texels): the gash opens and narrows slowly along its length, never in beads
 		void ShadeCut(Sheet& sh, int x, int y, float d, float dx, float dy, float sideS, float rs0, float wHere, float along)
 		{
-			// jagged: the gash opens and narrows along its length (one slow change down the whole cut), the lips are frayed
+			// the look (the reference): one long thin near-black slash, pointed at both ends and only a little
+			// wider in the middle; its edge soft and ragged like ink bleeding into the skin, with small irregular
+			// wisps along one side; matte, no bright rim, no crimson ring, no beads
 			const float fx = float(x), fy = float(y);
-			const float open = 0.82f + 0.36f * VNoise(along / 60.f, 17.3f);
-			const float fray = (VNoise(fx / 1.8f + 37.f, fy / 1.8f) - 0.5f) * 2.2f + (VNoise(fx / 4.f, fy / 4.f + 91.f) - 0.5f) * 1.6f;
-			const float rsJ = std::max(0.8f, rs0 * open + fray);
-			// one lip is cut steeper than the other (the blade comes in at an angle)
-			const float dE = d * (sideS > 0.f ? 1.f : 1.45f);
+			const bool  upper = sideS > 0.f;
+			// the width opens and narrows slowly along the cut (never per texel)
+			const float open = 0.85f + 0.3f * VNoise(along / 60.f, 17.3f);
+			const float rsJ = std::max(0.5f, rs0 * open);
+			// ragged edge: fine fray all along, and wisps that bleed out further on one side
+			const float fray = (VNoise(fx / 1.6f + 37.f, fy / 1.6f) - 0.5f) * 0.9f + (VNoise(fx / 3.5f, fy / 3.5f + 91.f) - 0.5f) * 0.8f;
+			const float wn = VNoise(along / 11.f, upper ? 3.1f : 8.7f);
+			const float wisp = std::max(0.f, wn - 0.5f) * (upper ? 3.f : 1.4f) * (rsJ + 1.5f);
+			const float edge = std::max(0.4f, rsJ + fray * std::min(1.f, rsJ / 2.f + 0.3f));
+			const float feather = std::max(1.2f, edge * 0.6f) + wisp;   // soft fall-off past the edge (the ink bleed), wisps reach further
+			if (d > edge + feather) return;
 			auto* q = &sh.rgba[(std::size_t(y) * kSheetN + x) * 4];
 			auto mixc = [&](float cr, float cg, float cb, float a) {
 				q[0] = std::uint8_t(q[0] + (cr - q[0]) * a);
 				q[1] = std::uint8_t(q[1] + (cg - q[1]) * a);
 				q[2] = std::uint8_t(q[2] + (cb - q[2]) * a);
 			};
-			// soaked margin: feathered, patchy dark crimson, matte; the cloth shows through it
-			const float marg = rsJ * 2.4f + 1.5f;
-			if (dE < marg) {
-				const float m = std::clamp(1.f - (dE - rsJ) / (marg - rsJ), 0.f, 1.f);
-				const float patch = 0.55f + 0.45f * VNoise(fx / 6.f + 13.f, fy / 6.f);
-				const float am = (dE <= rsJ) ? 1.f : std::pow(m, 1.4f) * patch;
-				if (am > 0.01f) {
-					mixc(70.f, 9.f, 9.f, std::min(1.f, am * 1.1f));
-					q[3] = std::uint8_t(std::max(float(q[3]), am * 225.f));
-					TornPixel(sh, x, y, 0.f, 0.f, std::uint8_t(12 + (1.f - am) * 90.f), false);
+			// coverage: solid inside the edge, feathering out patchily past it
+			float a;
+			if (d <= edge) a = 1.f;
+			else {
+				const float m = 1.f - (d - edge) / feather;
+				const float patch = 0.5f + 0.5f * VNoise(fx / 1.8f + 13.f, fy / 1.8f);
+				a = std::clamp(std::pow(m, 1.6f) * patch, 0.f, 1.f);
+			}
+			if (a > 0.01f) {
+				// near-black dark red, a shade lighter where it thins out into the skin
+				const float core = d < edge ? std::clamp(1.f - d / std::max(0.5f, edge), 0.f, 1.f) : 0.f;
+				const float cr = 40.f - 14.f * core, cg = 4.f - 2.f * core, cb = 4.f - 2.f * core;
+				mixc(cr, cg, cb, a);
+				q[3] = std::uint8_t(std::max(float(q[3]), a * 255.f));
+				TornPixel(sh, x, y, 0.f, 0.f, std::uint8_t(10 + (1.f - a) * 60.f), false);   // matte
+			}
+			// the opening's edges lean in a little (a cut, not a painted line), one side steeper; no shine
+			if (d > rsJ * 0.4f && d < rsJ * 1.3f && d > 1e-3f) {
+				const float band = 1.f - std::fabs(d - rsJ * 0.85f) / (rsJ * 0.45f + 1e-3f);
+				if (band > 0.f) {
+					const float steep = (upper ? 1.1f : 0.6f) * band;
+					TornPixel(sh, x, y, -dx / d * steep, dy / d * steep, 10, true);
 				}
 			}
-			// the lips: torn, frayed normals (no smooth tube), matte
-			if (dE > rsJ * 0.55f && dE < rsJ * 1.7f) {
-				const float band = 1.f - std::fabs(dE - rsJ) / (rsJ * 0.75f);
-				if (band > 0.f && d > 1e-3f) {
-					const float ox = dx / d, oy = dy / d;
-					const float steep = (sideS > 0.f ? 1.4f : 0.8f) * band;
-					const float n1 = (VNoise(fx / 1.3f, fy / 1.3f + 7.f) - 0.5f) * 1.6f, n2 = (VNoise(fx / 1.3f + 5.f, fy / 1.3f) - 0.5f) * 1.6f;
-					TornPixel(sh, x, y, -ox * steep + n1 * band, oy * steep + n2 * band, 10, true);
-				}
-			}
-			// inside: near-black crease, a V that is deepest on the cut line
-			if (dE < rsJ) {
-				const float e = std::clamp(1.f - dE / rsJ, 0.f, 1.f);
-				mixc(30.f, 3.f, 3.f, std::clamp(e * 1.6f, 0.f, 1.f));
-				q[3] = 255;
-			}
-			// the depth is one clean trench along the whole cut: no fraying, no lopsided lip, only a slow widening
-			// and narrowing along its length (never per texel or per stroke, which read as a row of holes)
+			// the depth: one clean trench along the whole cut, narrower than the dark line, pointed with it
 			{
-				const float taper = std::clamp(wHere / 0.6f, 0.3f, 1.f);
-				const float rsD = std::max(0.9f, rs0 * 0.75f * taper) * (0.88f + 0.24f * VNoise(along / 90.f, 5.1f));
+				const float taper = std::clamp(wHere / 0.6f, 0.2f, 1.f);
+				const float rsD = std::max(0.6f, rs0 * 0.7f * taper) * (0.9f + 0.2f * VNoise(along / 90.f, 5.1f));
 				if (d < rsD) {
 					const float e = std::clamp(1.f - d / rsD, 0.f, 1.f);
 					WoundPixel(sh, x, y, e * e * (3.f - 2.f * e));
@@ -1412,10 +1415,10 @@ namespace RB::Bodies
 				const float k = K[i] > 0.f ? K[i] : K[0];
 				if (k <= 0.f) { ++b.stat[2]; return; }
 				W[i] = w[first + i];
-				G[i] = std::max(1.4f, std::clamp(W[i] * 0.6f, 0.38f, 0.85f) / k * N);
+				G[i] = std::max(0.5f, std::clamp(W[i] * 0.45f, 0.03f, 0.85f) / k * N);   // (no width floor: pointed ends)
 				gmax = std::max(gmax, G[i]);
 			}
-			const float rmax = gmax * 1.25f * 2.4f * 1.45f + 6.f;
+			const float rmax = gmax * 1.15f * 3.f * 1.7f + 6.f;
 			float lx = 1e30f, ly = 1e30f, hx = -1e30f, hy = -1e30f;
 			for (std::size_t i = 0; i < n; ++i) { lx = std::min(lx, X[i]); ly = std::min(ly, Y[i]); hx = std::max(hx, X[i]); hy = std::max(hy, Y[i]); }
 			const int x0 = std::max(0, int(std::floor(lx - rmax))), x1 = std::min(kSheetN - 1, int(std::ceil(hx + rmax)));
@@ -2648,7 +2651,9 @@ namespace RB::Bodies
 						cl.pts = line;
 						for (int i = 0; i < n; ++i) {
 							const float u = float(i) / float(std::max(1, n - 1));
-							cl.w.push_back((0.5f * std::sin(3.14159f * u) + 0.12f) * std::clamp(width / 18.f, 0.6f, 1.5f));
+							// pointed at both ends, a little fuller just before the middle (where the blade bit deepest)
+							const float prof = std::pow(std::max(0.f, std::sin(3.14159f * std::pow(u, 0.9f))), 0.8f);
+							cl.w.push_back((0.62f * prof + 0.02f) * std::clamp(width / 18.f, 0.6f, 1.5f));
 						}
 						if (n >= 2) b.pendingCuts.push_back(std::move(cl));
 						else b.pending.push_back({ line[0], line[0], 0.62f * std::clamp(width / 18.f, 0.6f, 1.5f), true });
