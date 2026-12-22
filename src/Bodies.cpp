@@ -81,6 +81,7 @@ namespace RB::Bodies
 			float         stainScale = 1.0f;      // size of the world stains
 			float         stainBrightness = 0.45f; // the stain, pool and wall run textures are multiplied by this (1 = as painted)
 			std::uint32_t stainsPerFrame = 4;     // world marks made per frame (the rest wait their turn)
+			float         stumpPoolSize = 1.0f;   // size of the pool that spreads under each stump (0 = none)
 			bool          replaceWorldBlood = true; // the game's / Sanguine Symphony's floor and wall blood is drawn with our textures
 			bool          monsterBlood = true;    // insects bleed green, Dwarven machines black oil
 		} s;
@@ -146,6 +147,7 @@ namespace RB::Bodies
 					else if (k == "bDismemberSpurts") s.dismemberSpurts = std::stoi(v) != 0;
 					else if (k == "fStainScale") s.stainScale = std::stof(v);
 					else if (k == "fStainBrightness") s.stainBrightness = std::clamp(std::stof(v), 0.f, 2.f);
+					else if (k == "fStumpPoolSize") s.stumpPoolSize = std::clamp(std::stof(v), 0.f, 3.f);
 					else if (k == "uStainsPerFrame") s.stainsPerFrame = std::max<std::uint32_t>(1, std::stoul(v));
 					else if (k == "bReplaceWorldBlood") s.replaceWorldBlood = std::stoi(v) != 0;
 					else if (k == "bMonsterBlood") s.monsterBlood = std::stoi(v) != 0;
@@ -3274,6 +3276,7 @@ namespace RB::Bodies
 			d.at<float>(0x50) = h * k;
 		}
 		constexpr float kPoolMaxR = 11.f;   // a pool's largest half width, units
+		constexpr float kStumpPoolMaxR = 36.f;   // ... and of the one under a stump (a severed neck)
 
 		bool IsBloodSet(const RE::BGSTextureSet* ts)
 		{
@@ -3332,7 +3335,8 @@ namespace RB::Bodies
 				});
 			};
 			if (root) look(root);
-			else if (auto* land = a_cell->GetRuntimeData().cellLand; land && land->loadedData)
+			if (on.empty() && !ref)
+				if (auto* land = a_cell->GetRuntimeData().cellLand; land && land->loadedData)
 				for (auto* m : land->loadedData->mesh) if (m) look(m);
 			if (on.empty()) return 0;
 			// as the engine's own constructor and its impact code fill it (1.6: 1401FC810, 1406BADD0)
@@ -3709,7 +3713,7 @@ namespace RB::Bodies
 					}
 					const float big = std::max(a_data->at<float>(kWidth), a_data->at<float>(0x50));
 					if (ours && big > 30.f) ShrinkSplat(*a_data);
-					else if (const float most = 2.f * kPoolMaxR * s.stainScale; pool && big > most) {
+					else if (const float most = 2.f * kStumpPoolMaxR * std::max(1.f, s.stumpPoolSize) * s.stainScale; pool && big > most) {
 						a_data->at<float>(kWidth) *= most / big;
 						a_data->at<float>(0x50) *= most / big;
 					}
@@ -5711,6 +5715,150 @@ namespace RB::Bodies
 			if (ms > 1.0) spdlog::info("perf: stump work {:.2f} ms this frame ({} pieces, {} left)", ms, done, g_stumpJobs.size());
 		}
 
+		// ---- the pool under a stump: what drains out of the body once the stump has come to rest. Its own pool, apart
+		// from the small ones that gather where drops fall, spreading for half a minute to what such a cut leaves.
+		struct StumpPool
+		{
+			RE::ActorHandle               actor;
+			int                           bone;
+			RE::NiPointer<RE::NiAVObject> piece;
+			RE::BSFixedString             name;            // the gore piece's: later cuts swap the pieces for new ones
+			int                           kind;
+			float                         maxR;            // units (70 is a metre)
+			float                         until;           // gives up when the stump never comes to rest
+			float                         next = 0.f;
+			V3                            lastAt{};
+			int                           still = 0;
+			bool                          on = false;      // it has a place on the ground
+			V3                            pos{}, n{}, along{};
+			float                         t0 = 0.f, drawn = 0.f, squash = 1.f;
+			bool                          done = false;
+		};
+		std::vector<StumpPool> g_stumpPools;
+
+		void AddStumpPool(RE::Actor* a, int bone, RE::NiPointer<RE::NiAVObject> piece, const char* name)
+		{
+			if (!s.pools || s.stumpPoolSize <= 0.f || g_stumpPools.size() >= 32) return;
+			float R = 22.f;
+			if (HasText(name, "neck") || HasText(name, "head") || HasText(name, "decapitat")) R = 34.f;
+			else if (HasText(name, "thigh")) R = 31.f;
+			else if (HasText(name, "upperarm")) R = 25.f;
+			else if (HasText(name, "calf")) R = 24.f;
+			else if (HasText(name, "forearm")) R = 21.f;
+			else if (HasText(name, "hand") || HasText(name, "foot")) R = 14.f;
+			StumpPool p;
+			p.actor = a->GetHandle();
+			p.bone = bone;
+			if (piece) p.name = piece->name;
+			p.piece = std::move(piece);
+			p.kind = KindOf(a);
+			p.maxR = std::min(R * (0.88f + g_stumpRng() * 0.24f), kStumpPoolMaxR) * s.stumpPoolSize * s.stainScale;
+			p.until = g_time + 90.f;
+			g_stumpPools.push_back(std::move(p));
+		}
+
+		// the ground straight below, past any body lying in between
+		bool GroundUnder(V3 from, float down, WorldHitInfo& h)
+		{
+			const V3 end = from - V3{ 0, 0, down };
+			for (int i = 0; i < 4 && from.z > end.z + 0.5f; ++i) {
+				if (!WorldHit(from, end, h)) return false;
+				if (!(h.ref && h.ref->As<RE::Actor>())) return h.n.z > 0.6f;
+				from = h.p - V3{ 0, 0, 2.f };
+			}
+			return false;
+		}
+
+		// one size of the pool, on every floor piece it reaches: floors are laid in tiles, and a mark on only the one
+		// under its middle would end in a straight line at the tile's edge
+		int DrawStumpPool(const StumpPool& p, float R)
+		{
+			std::vector<WorldHitInfo> on;
+			const V3 side = norm(cross(p.n, p.along));
+			for (int i = 0; i < 9; ++i) {
+				const float a = float(i) * 0.7853982f;
+				const V3 q = i == 8 ? p.pos : p.pos + (p.along * std::cos(a) + side * std::sin(a)) * (R * 0.85f);
+				WorldHitInfo h;
+				if (!GroundUnder(q + V3{ 0, 0, 12.f }, 24.f, h) || std::fabs(dot(h.p - p.pos, p.n)) > 7.f) continue;
+				bool have = false;
+				for (auto& o : on) have = have || (h.ref ? o.ref == h.ref : !o.ref && o.obj == h.obj);
+				if (!have) on.push_back(h);
+			}
+			int took = 0;
+			for (auto& h : on) {
+				auto* cell = h.ref ? h.ref->GetParentCell() : nullptr;
+				if (!cell)
+					if (auto* tes = RE::TES::GetSingleton()) cell = tes->GetCell(RE::NiPoint3{ h.p.x, h.p.y, h.p.z });
+				took += PlaceWorld(h.obj, h.ref ? h.ref->GetHandle() : RE::ObjectRefHandle{}, cell, g_poolTS[p.kind] ? g_poolTS[p.kind] : g_poolTS[kRed],
+					p.pos, p.n, p.along, R * 2.f * p.squash, R * 2.f);
+			}
+			return took;
+		}
+
+		void ProcessStumpPools()
+		{
+			bool drew = false;   // one a frame: each is cut out of the floor's mesh
+			for (auto& p : g_stumpPools) {
+				if (g_time >= p.next) {
+					p.next = g_time + 0.25f;
+					auto a = p.actor.get();
+					V3   at, out;
+					auto* root = a ? a->Get3D(false) : nullptr;
+					if (root && !p.name.empty() && (!p.piece || !p.piece->parent))
+						if (auto* again = root->GetObjectByName(p.name)) p.piece.reset(again);
+					// the limb is back (a save was loaded): nothing bleeds here any more
+					const bool whole = root && !a->IsDead() && (p.name.empty() ? !BoneGone(root->GetObjectByName(kLimbBones[p.bone])) : !p.piece || !p.piece->parent);
+					if (!a || whole) { p.done = true; continue; }
+					const bool have = root && (p.name.empty() || (p.piece && p.piece->parent)) && StumpPoint(a.get(), p.bone, at, out, p.piece.get());
+					if (have) {
+						p.still = len(at - p.lastAt) < 2.f ? p.still + 1 : 0;
+						p.lastAt = at;
+					}
+					if (p.on && have && p.still >= 2 && len(V3{ at.x - p.pos.x, at.y - p.pos.y, 0.f }) > p.maxR + 12.f) {
+						// the body was moved: what is left in it pools at the new place
+						p.maxR *= std::sqrt(std::max(0.f, 1.f - (p.drawn / p.maxR) * (p.drawn / p.maxR)));
+						p.on = false;
+						p.drawn = 0.f;
+						if (p.maxR < 6.f) p.done = true;
+					}
+					WorldHitInfo h;
+					if (!p.on && !p.done) {
+						if (g_time > p.until) p.done = true;
+						else if (have && p.still >= 2 && GroundUnder(at + V3{ 0, 0, 8.f }, 48.f, h)) {
+							// a little out from the cut, where the blood runs to
+							p.on = true;
+							p.n = h.n;
+							V3 flat = out - h.n * dot(out, h.n);
+							p.pos = h.p + (len(flat) > 0.2f ? norm(flat) * std::min(p.maxR * 0.3f, 9.f) : V3{});
+							WorldHitInfo h2;
+							if (GroundUnder(p.pos + V3{ 0, 0, 12.f }, 24.f, h2)) { p.pos = h2.p; p.n = h2.n; }
+							else p.pos = h.p;
+							const float ang = g_stumpRng() * 6.2831853f;
+							p.along = norm(cross(p.n, V3{ std::cos(ang), std::sin(ang), 0.f }));
+							if (len(p.along) < 0.5f) p.along = V3{ 1, 0, 0 };
+							p.squash = 0.82f + g_stumpRng() * 0.18f;
+							p.t0 = g_time;
+							spdlog::info("stump pool: starts under {}, kind {}, will spread to {:.0f} units across", a->GetName(), p.kind, p.maxR * 2.f);
+						}
+					}
+				}
+				if (!p.on || p.done || drew) continue;
+				// fast at first, then slower and slower
+				const float R = p.maxR * std::sqrt(1.f - std::exp(-(g_time - p.t0 + 0.3f) / 11.f));
+				const bool  last = R > p.maxR * 0.97f;
+				if (R < p.drawn * 1.2f && !last) continue;
+				if (FrameLeft() < 0.5 && g_time - p.t0 < 60.f && R < p.drawn * 1.5f) continue;
+				drew = true;
+				const int took = DrawStumpPool(p, R);
+				p.drawn = R;
+				if (last) {
+					p.done = true;
+					spdlog::info("stump pool: full, {:.0f} units across, on {} pieces", R * 2.f, took);
+				}
+			}
+			std::erase_if(g_stumpPools, [](const StumpPool& p) { return p.done; });
+		}
+
 		void OnBoneStump(RE::Actor* a, int bone)
 		{
 			V3 at, out;
@@ -5722,6 +5870,7 @@ namespace RB::Bodies
 			SoakStump(a, at, out);
 			if (g_stumpBleeds.size() < 32)
 				g_stumpBleeds.push_back({ a->GetHandle(), bone, 10, g_time + 0.3f, 0.32f, nullptr });
+			AddStumpPool(a, bone, nullptr, kLimbBones[bone]);
 		}
 
 		// Next-Gen Decapitations and Dismembering Framework put a separate gore cap on the body where the part
@@ -5771,6 +5920,7 @@ namespace RB::Bodies
 					SoakStump(a, at, out);
 					if (g_stumpBleeds.size() < 32)
 						g_stumpBleeds.push_back({ a->GetHandle(), 0, 10, g_time + 0.3f, 0.32f, g });
+					AddStumpPool(a, 0, g, g->name.c_str());
 				}
 			}
 			it->second.vis.swap(vis);
@@ -6167,6 +6317,7 @@ namespace RB::Bodies
 		WatchDismember();
 		ProcessPulses();
 		ProcessStumpBleeds();
+		ProcessStumpPools();
 		g_prof.Mark("dismember");
 		std::uint32_t sheetsThisFrame = 0, cutsThisFrame = 0;
 		{
