@@ -86,6 +86,9 @@ namespace RB::Bodies
 			float         streamBlade = 0.15f;    // the same for a cut by a blade
 			float         streamPower = 1.0f;     // how far that stream reaches
 			float         stumpPoolSize = 1.0f;   // size of the pool that spreads under each stump (0 = none)
+			float         poolSpread = 3.0f;      // seconds: a pool under a stump or a body starts at a third of its size, near full after 3x this
+			float         wallRunWidth = 2.0f;    // wall runs wider than TTWVR's 3.5-10 mm (those were too thin to see in Skyrim)
+			float         wallRunLength = 2.5f;   // and longer: blood soaks into the wall this many times slower
 			bool          replaceWorldBlood = true; // the game's / Sanguine Symphony's floor and wall blood is drawn with our textures
 			bool          monsterBlood = true;    // insects bleed green, Dwarven machines black oil
 		} s;
@@ -156,6 +159,9 @@ namespace RB::Bodies
 					else if (k == "fArteryChanceBlade") s.streamBlade = std::clamp(std::stof(v), 0.f, 1.f);
 					else if (k == "fArteryPower") s.streamPower = std::clamp(std::stof(v), 0.2f, 3.f);
 					else if (k == "fStumpPoolSize") s.stumpPoolSize = std::clamp(std::stof(v), 0.f, 3.f);
+					else if (k == "fPoolSpread") s.poolSpread = std::clamp(std::stof(v), 0.5f, 30.f);
+					else if (k == "fWallRunWidth") s.wallRunWidth = std::clamp(std::stof(v), 0.5f, 5.f);
+					else if (k == "fWallRunLength") s.wallRunLength = std::clamp(std::stof(v), 0.5f, 6.f);
 					else if (k == "uStainsPerFrame") s.stainsPerFrame = std::max<std::uint32_t>(1, std::stoul(v));
 					else if (k == "bReplaceWorldBlood") s.replaceWorldBlood = std::stoi(v) != 0;
 					else if (k == "bMonsterBlood") s.monsterBlood = std::stoi(v) != 0;
@@ -3630,16 +3636,20 @@ namespace RB::Bodies
 				const float step = std::clamp(r.vol * 30.f + 1.f, 1.f, 9.f) * 0.7f * std::min(dt, 0.1f);
 				const float wmm = std::clamp(std::sqrt(r.vol) * 14.f + 3.5f, 3.5f, 10.f);
 				r.len += step;
-				r.vol -= wmm * 0.0012f * step * r.absorb;
-				if (len(dd) < 0.3f || r.age > 20.f || r.vol <= 0.008f || r.len > 45.f) r.alive = false;
+				r.vol -= wmm * 0.0012f * step * r.absorb / s.wallRunLength;
+				if (len(dd) < 0.3f || r.age > 20.f || r.vol <= 0.008f || r.len > 45.f * std::max(1.f, s.wallRunLength * 0.6f)) r.alive = false;
 				// drawn as one long mark that is laid again, longer, as it grows (a chain of short ones used up the
 				// game's decals and showed its joints)
 				const float L = r.len + 1.f;
 				if (L > std::max(2.5f, r.stamped * 1.5f) || (!r.alive && r.stamped > 0.f && L > r.stamped * 1.1f)) {
 					const V3 down = norm(dd);
 					const float pmm = std::min((4.f + r.thick * 3.f) * (0.8f + std::min(L, 30.f) / 60.f), 11.f);
-					const float wu = pmm * 0.06999f / 0.26f * s.widthScale;  // stripe is ~26% of the texture
-					PlaceWorld(r.obj.get(), r.ref, r.cell, g_wallTS[r.kind], r.start + down * (L * 0.5f - 0.5f), r.n, down, wu, L);
+					const float wu = pmm * 0.06999f / 0.26f * s.widthScale * s.wallRunWidth;  // stripe is ~26% of the texture
+					const int took = PlaceWorld(r.obj.get(), r.ref, r.cell, g_wallTS[r.kind], r.start + down * (L * 0.5f - 0.5f), r.n, down, wu, L);
+					if (r.stamped <= 0.f && g_worldLog) {
+						--g_worldLog;
+						spdlog::info("wall run: first mark down, {:.1f} units long and {:.1f} wide, on {} pieces{}", L, wu * 0.26f, took, took ? "" : " - the game refused it");
+					}
 					r.stamped = L;
 				}
 			}
@@ -6027,11 +6037,15 @@ namespace RB::Bodies
 						p.lastAt = at;
 					}
 					if (p.on && have && p.still >= 2 && len(V3{ at.x - p.pos.x, at.y - p.pos.y, 0.f }) > p.maxR + 12.f) {
-						// the body was moved: what is left in it pools at the new place
-						p.maxR *= std::sqrt(std::max(0.f, 1.f - (p.drawn / p.maxR) * (p.drawn / p.maxR)));
-						p.on = false;
-						p.drawn = 0.f;
-						if (p.maxR < 6.f) p.done = true;
+						// the body was moved: a pool already half grown stays as it is (it was starting again under the
+						// body each time it slid, and none ever finished); a young one moves with the body
+						if (p.drawn >= p.maxR * 0.5f) p.done = true;
+						else {
+							p.maxR *= std::sqrt(std::max(0.f, 1.f - (p.drawn / p.maxR) * (p.drawn / p.maxR)));
+							p.on = false;
+							p.drawn = 0.f;
+							if (p.maxR < 6.f) p.done = true;
+						}
 					}
 					WorldHitInfo h;
 					if (!p.on && !p.done) {
@@ -6055,13 +6069,17 @@ namespace RB::Bodies
 					}
 				}
 				if (!p.on || p.done || drew) continue;
-				// fast at first, then slower and slower
-				const float R = p.maxR * std::sqrt(1.f - std::exp(-(g_time - p.t0 + 0.3f) / 11.f));
+				// a third of its size at once, then spreading, full in about 9 s (it took half a minute, and a pool
+				// should show as soon as the body is down)
+				const float R = p.maxR * (0.35f + 0.65f * (1.f - std::exp(-(g_time - p.t0) / s.poolSpread)));
 				const bool  last = R > p.maxR * 0.97f;
 				if (R < p.drawn * 1.2f && !last) continue;
 				if (FrameLeft() < 0.5 && g_time - p.t0 < 60.f && R < p.drawn * 1.5f) continue;
 				drew = true;
 				const int took = DrawStumpPool(p, R);
+				if (p.drawn <= 0.f)
+					spdlog::info("{} pool: first mark down, {:.0f} units across, on {} floor pieces{}", p.body ? "body" : "stump", R * 2.f, took,
+						took ? "" : " - the game refused it");
 				p.drawn = R;
 				if (last) {
 					p.done = true;
