@@ -55,6 +55,10 @@ namespace RB::Bodies
 			float         voxelCm = 0.5f;          // voxel size, cm
 			int           voxelBodies = 8;         // most bodies voxelised at once       // debug: write the first wounded body pieces + the real hit for the offline voxel gore tool
 			float         dropScale = 1.0f;       // size of the drawn drops
+			// colour of the drawn drops (their effect shader is unlit, so it is set dark to sit with the lit wounds)
+			float         dropR = 0.22f, dropG = 0.015f, dropB = 0.012f;
+			float         dropBrightness = 1.0f;  // multiplies the drop colour
+			float         dropBudgetMs = 3.0f;    // most time a frame spends moving drops; the rest wait for the next frame
 			bool          woundDepth = true;      // cuts and punctures get depth (their own normal map)
 			bool          flipGreen = false;      // normal map green channel convention
 			float         woundUnits = 14.0f;     // how deep a fully deep wound looks (game units, ~20 cm)
@@ -101,6 +105,11 @@ namespace RB::Bodies
 					else if (k == "fVoxelSizeCm") s.voxelCm = std::stof(v);
 					else if (k == "uMaxVoxelBodies") s.voxelBodies = std::stoi(v);
 					else if (k == "fDropScale") s.dropScale = std::stof(v);
+					else if (k == "fDropBrightness") s.dropBrightness = std::stof(v);
+					else if (k == "fDropRed") s.dropR = std::stof(v);
+					else if (k == "fDropGreen") s.dropG = std::stof(v);
+					else if (k == "fDropBlue") s.dropB = std::stof(v);
+					else if (k == "fDropBudgetMs") s.dropBudgetMs = std::stof(v);
 					else if (k == "bWoundDepth") s.woundDepth = std::stoi(v) != 0;
 					else if (k == "bFlipNormalGreen") s.flipGreen = std::stoi(v) != 0;
 					else if (k == "fWoundDepthUnits") s.woundUnits = std::stof(v);
@@ -1848,7 +1857,24 @@ namespace RB::Bodies
 			const void* skip;   // the piece it left from: ignored for its first moments
 			float       shown = 0.f;   // unused
 			RE::NiPointer<RE::BSTempEffectParticle> fx;   // our own drop model (meshes\RealBlood\drop.nif), moved with it
+			bool        tinted = false;
 		};
+		// the drop model's effect shader draws unlit (full bright whatever the light): give it a dark blood colour.
+		// Absolute values, never scaled from what is there: the material can be shared by every drop.
+		void TintDrop(RE::NiAVObject* a_obj)
+		{
+			if (!a_obj) return;
+			const float k = std::max(0.f, s.dropBrightness);
+			RE::BSVisit::TraverseScenegraphGeometries(a_obj, [&](RE::BSGeometry* g) {
+				auto* esp = g ? netimmerse_cast<RE::BSEffectShaderProperty*>(g->GetGeometryRuntimeData().properties[RE::BSGeometry::States::kEffect].get()) : nullptr;
+				auto* mat = esp ? static_cast<RE::BSEffectShaderMaterial*>(esp->material) : nullptr;
+				if (mat) {
+					mat->baseColor = RE::NiColorA{ s.dropR * k, s.dropG * k, s.dropB * k, 1.f };
+					mat->baseColorScale = 1.f;
+				}
+				return RE::BSVisit::BSVisitControl::kContinue;
+			});
+		}
 		std::vector<Drop> g_drops;
 
 		void PaintSplat(Body& b, std::int32_t tri, const V3& bc, const V3& vel, float r)
@@ -2080,7 +2106,22 @@ namespace RB::Bodies
 					if (auto a = h.get()) addActor(a.get());
 			const float hstep = 1.f / 60.f;
 			const int steps = std::max(1, int(std::lround(dt * 60.f)));
-			for (auto& d : g_drops) {
+			// a time budget: with many drops in the air a slow frame must not make the next one slower still
+			// (drops past the budget just wait for the next frame, starting with the ones that waited this time)
+			using DropClock = std::chrono::steady_clock;
+			const auto dropStart = DropClock::now();
+			const auto budget = std::chrono::duration<double, std::milli>(std::max(0.5f, s.dropBudgetMs));
+			static std::size_t s_dropFirst = 0;
+			const std::size_t nDrops = g_drops.size();
+			bool overBudget = false;
+			for (std::size_t di = 0; di < nDrops; ++di) {
+				auto& d = g_drops[(s_dropFirst + di) % nDrops];
+				if (!overBudget && (di & 7) == 0 && di && DropClock::now() - dropStart > budget) {
+					overBudget = true;
+					s_dropFirst = (s_dropFirst + di) % nDrops;
+					Dbg("drops: over the {:.1f} ms budget after {} of {} drops", s.dropBudgetMs, di, nDrops);
+				}
+				if (overBudget) continue;
 				for (int k = 0; k < steps && d.age >= 0.f; ++k) {
 					const V3 a = d.p;
 					d.v.z -= 686.6019f * hstep;
@@ -2173,6 +2214,7 @@ namespace RB::Bodies
 							o && o->AsNode() ? o->AsNode()->GetChildren().size() : 0, o ? o->GetFlags().any(RE::NiAVObject::Flag::kHidden) : false);
 					}
 					if (auto* obj = d.fx->particleObject.get()) {
+						if (!d.tinted) { TintDrop(obj); d.tinted = true; }
 						// motion streak: fast drops read as short red streaks, slow ones as round beads
 						const float sp = len(d.v);
 						const float stretch = std::clamp(1.f + sp / 160.f, 1.f, 4.f);
@@ -3132,15 +3174,17 @@ namespace RB::Bodies
 
 		// ---- where arrows really struck: the game's own impact (ArrowProjectile::AddImpact, vtable 0xBD) gives the
 		// point and the flight velocity; a ranged hit takes them from here instead of searching for the arrow after
-		struct ArrowImpact { RE::ObjectRefHandle target, shooter, arrow; V3 at, vel; float t; };
+		struct ArrowImpact { RE::ObjectRefHandle target, shooter; RE::FormID arrow; V3 at, vel; float t; };
 		std::mutex               g_impactLock;
 		std::vector<ArrowImpact> g_arrowImpacts;
 		// each arrow wounds once: the game can report one arrow's impact more than once (and a stuck arrow stays
-		// near the body), so every arrow that has been turned into a wound, or reported, is remembered for a while
-		struct SeenArrow { RE::ObjectRefHandle arrow; float t; };
+		// near the body), so every arrow that has been turned into a wound, or reported, is remembered for a while.
+		// Arrows are told apart by their reference's form id: no handle is made for them here (that takes the
+		// game's handle lock, and the impact runs inside the game's projectile update).
+		struct SeenArrow { RE::FormID arrow; float t; };
 		std::vector<SeenArrow> g_seenArrows;   // under g_impactLock
 		constexpr float        kArrowMemory = 3.f;
-		bool ArrowSeenLocked(const RE::ObjectRefHandle& a_arrow)
+		bool ArrowSeenLocked(RE::FormID a_arrow)
 		{
 			if (!a_arrow) return false;
 			std::erase_if(g_seenArrows, [](const SeenArrow& a) { return g_time - a.t > kArrowMemory || g_time < a.t; });
@@ -3148,7 +3192,7 @@ namespace RB::Bodies
 				if (a.arrow == a_arrow) return true;
 			return false;
 		}
-		void MarkArrowLocked(const RE::ObjectRefHandle& a_arrow)
+		void MarkArrowLocked(RE::FormID a_arrow)
 		{
 			if (!a_arrow || ArrowSeenLocked(a_arrow)) return;
 			if (g_seenArrows.size() > 64) g_seenArrows.erase(g_seenArrows.begin());
@@ -3171,27 +3215,26 @@ namespace RB::Bodies
 			{
 				// the arrow's own flight, read before the game stops it
 				V3 flight{};
-				RE::ObjectRefHandle shooter, arrow;
-				try {
-					if (a_this) {
-						auto& rd = a_this->GetProjectileRuntimeData();
-						flight = P3(rd.velocity);
-						shooter = rd.shooter;
-						arrow = a_this->GetHandle();
-					}
-				} catch (...) {}
+				RE::ObjectRefHandle shooter;
+				RE::FormID arrow = 0;
+				const bool onActor = a_ref && a_ref->As<RE::Actor>();
+				if (a_this && onActor) {
+					auto& rd = a_this->GetProjectileRuntimeData();
+					flight = P3(rd.velocity);
+					shooter = rd.shooter;
+					arrow = a_this->GetFormID();
+				}
 				func(a_this, a_ref, a_loc, a_vel, a_col, a_6, a_7);
-				try {
-					if (a_ref && a_ref->As<RE::Actor>()) {
-						std::scoped_lock l(g_impactLock);
-						if (ArrowSeenLocked(arrow)) return;   // this arrow has already been reported
-						MarkArrowLocked(arrow);
-						V3 v = P3(a_vel);
-						if (len(v) < kStoppedArrow && len(flight) >= kStoppedArrow) v = flight;
-						if (g_arrowImpacts.size() > 32) g_arrowImpacts.erase(g_arrowImpacts.begin());
-						g_arrowImpacts.push_back({ a_ref->GetHandle(), shooter, arrow, P3(a_loc), v, g_time });
-					}
-				} catch (...) {}
+				if (onActor) {
+					const RE::ObjectRefHandle target = a_ref->GetHandle();   // (outside our lock)
+					V3 v = P3(a_vel);
+					if (len(v) < kStoppedArrow && len(flight) >= kStoppedArrow) v = flight;
+					std::scoped_lock l(g_impactLock);
+					if (ArrowSeenLocked(arrow)) return;   // this arrow has already been reported
+					MarkArrowLocked(arrow);
+					if (g_arrowImpacts.size() > 32) g_arrowImpacts.erase(g_arrowImpacts.begin());
+					g_arrowImpacts.push_back({ target, shooter, arrow, P3(a_loc), v, g_time });
+				}
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
 		};
@@ -3822,10 +3865,16 @@ namespace RB::Bodies
 						const V3 c = r3 ? P3(r3->worldBound.center) : P3(victim->GetPosition());
 						const float reach = (r3 ? r3->worldBound.radius : 60.f) + 40.f;
 						float bestLive = 1e30f;
-						RE::ObjectRefHandle chosen;
+						RE::FormID chosen = 0;
+						// the arrows that already made a wound, read first: our lock is never held inside the game's
+						std::vector<RE::FormID> seen;
+						{
+							std::scoped_lock il(g_impactLock);
+							std::erase_if(g_seenArrows, [](const SeenArrow& a) { return g_time - a.t > kArrowMemory || g_time < a.t; });
+							for (auto& a : g_seenArrows) seen.push_back(a.arrow);
+						}
 						{
 							RE::BSSpinLockGuard guard(pm->projectileLock);
-							std::scoped_lock il(g_impactLock);
 							for (auto* list : { &pm->limited, &pm->unlimited, &pm->pending })
 								for (auto& ph : *list) {
 									auto pp = ph.get();
@@ -3833,8 +3882,8 @@ namespace RB::Bodies
 									if (!pr || !pr->As<RE::ArrowProjectile>()) continue;
 									auto& rd = pr->GetProjectileRuntimeData();
 									if (rd.shooter.get().get() != attacker) continue;
-									const RE::ObjectRefHandle self = pr->GetHandle();
-									if (ArrowSeenLocked(self)) continue;   // an arrow that already made its wound (stuck in them from before)
+									const RE::FormID self = pr->GetFormID();
+									if (std::find(seen.begin(), seen.end(), self) != seen.end()) continue;   // an arrow that already made its wound (stuck in them from before)
 									const V3 at = P3(pr->GetPosition());
 									if (len(at - c) > reach || rd.livingTime > bestLive) continue;
 									bestLive = rd.livingTime;
@@ -3848,8 +3897,8 @@ namespace RB::Bodies
 									lh.hasPos = true;
 									chosen = self;
 								}
-							MarkArrowLocked(chosen);
 						}
+						if (chosen) { std::scoped_lock il(g_impactLock); MarkArrowLocked(chosen); }
 					}
 				}
 				if (lh.ranged) {
