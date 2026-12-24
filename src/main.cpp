@@ -191,7 +191,7 @@ namespace RB
 }
 
 SKSEPluginInfo(
-    .Version = REL::Version{ 0, 9, 27, 0 },
+    .Version = REL::Version{ 0, 9, 29, 0 },
     .Name = "RealBlood"sv,
     .Author = "MrSkarKasm"sv,
     .StructCompatibility = SKSE::StructCompatibility::Independent,
