@@ -608,7 +608,6 @@ namespace RB::Bodies
 				double rel = tot > 0 ? err / tot : 1e30;
 				if (stumpPiece && edgesKept * 5 < edgesAll) rel = 1e30;   // nearly all collapsed: no way to tell
 				if (stumpPiece && rel < 1e29) rel *= 0.5;               // (and the rest bends a lot near the cut)
-				if (false) Dbg("body '{}': reading '{}' -> edge error {:.1f}%", g->name.c_str(), cands[ci].name, rel * 100.0);
 				if (rel < best) { best = rel; bi = ci; }
 			}
 			if (cands.empty() || best > 0.15) {
@@ -677,7 +676,6 @@ namespace RB::Bodies
 						++counted;
 						if (std::isfinite(q[0]) && std::isfinite(q[1]) && q[0] > -4.f && q[0] < 5.f && q[1] > -4.f && q[1] < 5.f) ++inRange;
 					}
-					if (false) Dbg("body '{}': uv slot +{}: {} of {} in range", g->name.c_str(), o, inRange, counted);
 					if (inRange < counted * 0.85) continue;
 					std::vector<double> lk;
 					std::size_t tried = 0;
@@ -698,7 +696,6 @@ namespace RB::Bodies
 					// spread between the 20th and 80th percentile of log(units per uv): a real UV map is even
 					const double spread = lk[lk.size() * 4 / 5] - lk[lk.size() / 5];
 					const double kMed = std::exp(lk[lk.size() / 2]);
-					if (false) Dbg("body '{}': uv slot +{} -> stretch spread {:.2f}, {:.0f} units per uv", g->name.c_str(), o, spread, kMed);
 					if (kMed < 5.0 || kMed > 5000.0) continue;
 					if (spread < bestScore) { bestScore = spread; bestOff = o; }
 				}
@@ -2630,24 +2627,6 @@ namespace RB::Bodies
 			return true;
 		}
 		void WorldStain(const WorldHitInfo& h, const V3& vel, float r, int kind);
-
-		bool WorldBlocks(const V3& a, const V3& e)
-		{
-			auto* pc = RE::PlayerCharacter::GetSingleton();
-			auto* cell = pc ? pc->GetParentCell() : nullptr;
-			auto* world = cell ? cell->GetbhkWorld() : nullptr;
-			if (!world) return true;
-			const float sc = RE::bhkWorld::GetWorldScale();
-			RE::bhkPickData pick;
-			pick.rayInput.from = RE::hkVector4(a.x * sc, a.y * sc, a.z * sc, 0.f);
-			pick.rayInput.to = RE::hkVector4(e.x * sc, e.y * sc, e.z * sc, 0.f);
-			pick.rayInput.filterInfo = (RE::bhkCollisionFilter::GetSingleton()->GetNewSystemGroup() << 16) | std::uint32_t(RE::COL_LAYER::kLOS);
-			{
-				RE::BSReadLockGuard lock(world->worldLock);
-				world->PickObject(pick);
-			}
-			return pick.rayOutput.HasHit();
-		}
 
 		void StepDrops(float dt)
 		{
@@ -5009,7 +4988,10 @@ namespace RB::Bodies
 		// Each limb bleeds as a stump once: the dismemberment mod puts its gore pieces on again with later cuts, which
 		// looked like new stumps (the same three limbs were soaked again 35 s later, a second's work in one go).
 		// The limb is the limb bone nearest the stump; the head and the neck are one.
-		std::unordered_map<std::uint32_t, std::uint32_t> g_stumpLimbs;   // by actor FormID: limbs already done
+		// (with the 3D they were seen on: someone raised from the dead, or reloaded, has their limbs back and can lose
+		// them again)
+		struct StumpLimbs { const void* root = nullptr; std::uint32_t done = 0; };
+		std::unordered_map<std::uint32_t, StumpLimbs> g_stumpLimbs;   // by actor FormID: limbs already done
 		int NearestLimb(RE::Actor* a, const V3& at)
 		{
 			auto* root = a ? a->Get3D(false) : nullptr;
@@ -5033,7 +5015,9 @@ namespace RB::Bodies
 				if (len(x.at - at) < 20.f) return true;
 			int limb = NearestLimb(a, at);
 			if (limb == 1) limb = 0;
-			auto& done = g_stumpLimbs[a->GetFormID()];
+			auto& sl = g_stumpLimbs[a->GetFormID()];
+			if (const void* root = a->Get3D(false); sl.root != root) { sl.root = root; sl.done = 0; }
+			auto& done = sl.done;
 			if (limb >= 0 && (done & (1u << limb))) {
 				Dbg("stump: {} - that limb already bled as a stump; the gore pieces came back with a later cut", a->GetName());
 				return true;
@@ -6206,9 +6190,21 @@ namespace RB::Bodies
 			if (auto* pl = RE::ProcessLists::GetSingleton())
 				for (auto& h : pl->highActorHandles)
 					if (auto a = h.get(); a && a->Get3D(false) && len(P3(a->GetPosition()) - pp) < 2500.f) actors.push_back(a.get());
+			// Only someone just hit or in a kill move can lose a part (see "violent" below), so everyone else is looked at
+			// once a second, just to keep what they look like now: walking every piece and limb bone of every person
+			// nearby ten times a second cost about 0.7 ms a frame in town, with nobody bleeding.
+			static std::unordered_map<std::uint32_t, float> nextLook;
+			if (nextLook.size() > 512) nextLook.clear();
 			for (auto* a : actors) {
 				auto* root = a->Get3D(false);
 				if (!root) continue;
+				{
+					auto lh = g_lastHitAt.find(a->GetFormID());
+					const bool hot = (lh != g_lastHitAt.end() && g_time - lh->second < 6.f) || a->IsInKillMove();
+					float& nx = nextLook[a->GetFormID()];
+					if (!hot && g_time < nx) continue;
+					nx = g_time + 1.f;
+				}
 				RE::BSVisit::TraverseScenegraphGeometries(root, [&](RE::BSGeometry* g) {
 					auto* t = g ? g->AsTriShape() : nullptr;
 					auto* sk = t ? netimmerse_cast<RE::BSDismemberSkinInstance*>(t->GetGeometryRuntimeData().skinInstance.get()) : nullptr;
@@ -6292,7 +6288,7 @@ namespace RB::Bodies
 					Dbg("arrow: hit on {} (projectile {:08X})", e->target->GetName(), e->projectile);
 					// (no search for the arrow object here: the game's reference-range search crashed when called from
 					// inside the hit event, and the event's projectile id is 0 anyway - the wound is aimed from the shooter)
-					if (s.ownHits || true) g_lateHits.push_back(lh);
+					g_lateHits.push_back(lh);
 					return RE::BSEventNotifyControl::kContinue;
 				}
 				if (!w || !w->IsMelee())
@@ -6315,6 +6311,7 @@ namespace RB::Bodies
 	void Install(const std::unordered_set<const RE::BGSTextureSet*>* a_ours)
 	{
 		LoadSettings();
+		LoadBruiseArt();   // (read here, at load: in the first frame of play it was a 10 ms hitch)
 		Gore::Configure(s.voxelGore, s.voxelCm, s.voxelBodies);
 		if (s.dumpGore)
 			if (auto dir = SKSE::log::log_directory()) Gore::SetDumpDir(dir->string());
@@ -6513,10 +6510,6 @@ namespace RB::Bodies
 		if (g_addSimple.address())
 			UpdateWorld(a_dt);
 		g_prof.Mark("world");
-		if (g_bruiseArt.empty()) {
-			static bool tried = false;
-			if (!tried) { tried = true; LoadBruiseArt(); }
-		}
 		for (auto& fh : g_faceHits) {
 			Body* b = fh.head && fh.head->parent ? GetBody(fh.head.get()) : nullptr;
 			if (!b || !Pose(*b)) { Dbg("face: head not usable"); continue; }
