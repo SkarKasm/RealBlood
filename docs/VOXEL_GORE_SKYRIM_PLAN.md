@@ -160,6 +160,24 @@ leave dismemberment to it at first, and only let Real Blood sever what a blade r
 7. **Blood rewired** to the new wounds.
 8. **Later:** severed pieces; then the active ragdolls (HitReact + Jolt) as their own project.
 
+## How milestones 3 and 4 were done (0.9.29)
+
+A 0.5 cm voxel cannot show a slash 5 mm wide: the voxel walls came out jagged and wide, with raw flesh showing round
+them. So sword cuts are cut exactly instead (`src/gore/cutmesh.h`): the skin's triangles are split along the sides of the same
+line the painted slash follows, and each new edge hangs a wall down to the bottom of the cut. The voxel grid
+(`Gore.cpp`) stays as it was, for what needs volume later (limbs cut through, severed pieces).
+
+- **Drawing** (`src/CutDraw.cpp`): the lighting and utility shaders' SetupGeometry says which piece is being drawn. For a
+  wounded one, each partition's DrawIndexed becomes: the kept triangles (our index buffer), our triangles (our vertex
+  buffer, the piece's own format), then the walls with our pixel shader. All use the game's skinning, so nothing is posed
+  on the CPU. The blood layers over the piece are cut the same way.
+- **Heavy armour** dents (its vertices pushed in, in the same substitution) and is cut through more often as health falls: never above
+  90 % health, always below 15 %.
+- **Not yet:** FaceGen heads (their positions are a separate stream; they keep the painted cut), skin under clothes that
+  were cut, arrows, runs starting at the rim.
+- **Settings:** `bDrawCuts`, `fCutWidth`, `fCutDepth`, `bArmourDents`, `fDentDepth`.
+- **Check:** `gore_offline --slash <dump.bin | mesh.obj | test> <out prefix>` builds exactly what is drawn and fires rays into the cut.
+
 ## December source
 
 `ref/brutally-realrtcw-2026-12-20/` (branch `gore-wound-walls` 4063439 + the 19 December cull fix). Relevant:

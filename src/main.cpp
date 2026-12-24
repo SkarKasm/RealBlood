@@ -202,7 +202,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
     SKSE::Init(a_skse);
     RB::SetupLog();
     RB::WoundShader::InstallEarly();
-    SKSE::log::info("Real Blood 0.9.28 loading");
+    SKSE::log::info("Real Blood 0.9.29 loading");
     RB::InstallHooks();
     SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
         if (a_msg->type == SKSE::MessagingInterface::kDataLoaded) { RB::OnDataLoaded(); RB::Bodies::InstallHitSources(); }

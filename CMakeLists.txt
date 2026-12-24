@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(RealBlood VERSION 0.9.28 LANGUAGES CXX)
+project(RealBlood VERSION 0.9.29 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -13,7 +13,7 @@ set(ENABLE_SKYRIM_SE ON CACHE BOOL "" FORCE)
 set(ENABLE_SKYRIM_AE ON CACHE BOOL "" FORCE)
 add_subdirectory(extern/CommonLibSSE-NG EXCLUDE_FROM_ALL)
 
-add_library(RealBlood SHARED src/main.cpp src/Bodies.cpp src/BodyRuns.cpp src/WoundShader.cpp src/Gore.cpp src/gore/gorecore.cpp)
+add_library(RealBlood SHARED src/main.cpp src/Bodies.cpp src/BodyRuns.cpp src/WoundShader.cpp src/CutDraw.cpp src/Gore.cpp src/gore/gorecore.cpp)
 target_link_libraries(RealBlood PRIVATE CommonLibSSE::CommonLibSSE)
 target_compile_options(RealBlood PRIVATE /utf-8 /EHsc /permissive- /Zc:preprocessor)
 target_precompile_headers(RealBlood PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/extern/CommonLibSSE-NG/include/SKSE/Impl/PCH.h")

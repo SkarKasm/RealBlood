@@ -8,6 +8,9 @@
 //   <out>_walls.obj  the wound walls (vertex colours by depth: the gore layers' depth colour)
 //   <out>_front.ppm / <out>_side.ppm   software renders: straight at the cut and at a slant
 // Usage: gore_offline <dump.bin> <out prefix>      gore_offline --test <out prefix>
+//        gore_offline --slash <dump.bin | mesh.obj | test> <out prefix> [half width] [depth] [dent]   (game units)
+//   --slash: the cut as the game draws it (src/gore/cutmesh.h), checked from outside with thousands of rays
+#include "../../src/gore/cutmesh.h"
 #include "../../src/gore/slash.h"
 
 #include <algorithm>
@@ -235,8 +238,209 @@ namespace
 	}
 }
 
+namespace
+{
+	// ---- --slash: what RealBlood.dll draws ----
+	bool ReadObj(const char* path, Dump& d)
+	{
+		std::ifstream f(path);
+		if (!f) return false;
+		std::string line;
+		while (std::getline(f, line)) {
+			V3 p;
+			unsigned a, b, c;
+			if (std::sscanf(line.c_str(), "v %f %f %f", &p.x, &p.y, &p.z) == 3) d.pos.push_back(p * kUnitsPerMetre);
+			else if (std::sscanf(line.c_str(), "f %u %u %u", &a, &b, &c) == 3) d.idx.insert(d.idx.end(), { a - 1, b - 1, c - 1 });
+		}
+		d.nrm.assign(d.pos.size(), V3{ 0, 0, 0 });
+		for (std::size_t t = 0; t + 2 < d.idx.size(); t += 3) {
+			const V3 n = cross(d.pos[d.idx[t + 1]] - d.pos[d.idx[t]], d.pos[d.idx[t + 2]] - d.pos[d.idx[t]]);
+			for (int k = 0; k < 3; ++k) d.nrm[d.idx[t + k]] = d.nrm[d.idx[t + k]] + n;
+		}
+		for (auto& n : d.nrm) n = norm(n);
+		d.piece = path;
+		return !d.pos.empty() && !d.idx.empty();
+	}
+
+	struct Near { std::uint32_t tri; V3 p, n; float gap; };
+	Near NearestSkin(const Dump& d, V3 q)
+	{
+		Near best{ 0, {}, {}, 1e9f };
+		for (std::uint32_t t = 0; t < d.idx.size() / 3; ++t) {
+			const V3 a = d.pos[d.idx[t * 3]], b = d.pos[d.idx[t * 3 + 1]], c = d.pos[d.idx[t * 3 + 2]];
+			const V3 p = ClosestOnTri(q, a, b, c);
+			if (const float g = len(p - q); g < best.gap) {
+				const float w0 = len(cross(b - p, c - p)), w1 = len(cross(c - p, a - p)), w2 = len(cross(a - p, b - p));
+				best = { t, p, norm(d.nrm[d.idx[t * 3]] * w0 + d.nrm[d.idx[t * 3 + 1]] * w1 + d.nrm[d.idx[t * 3 + 2]] * w2), g };
+			}
+		}
+		return best;
+	}
+
+	int Slash(Dump& d, const std::string& out, float half, float depth, float dent)
+	{
+		using namespace rbgore;
+		std::printf("'%s': %zu verts, %zu tris\n", d.piece.c_str(), d.pos.size(), d.idx.size() / 3);
+		// walked along the skin from the hit both ways, as the game does (8 steps a side, a slight bend)
+		const float reach = 0.27f * 40.f;
+		const Near hit = NearestSkin(d, d.hit);
+		V3 along = norm(d.dir - hit.n * dot(d.dir, hit.n));
+		std::vector<cut::Point> side[2];
+		for (int s = 0; s < 2; ++s) {
+			V3 p = hit.p, n = hit.n, h = along;
+			for (int i = 1; i <= 8; ++i) {
+				h = norm(h - n * dot(h, n));
+				const Near q = NearestSkin(d, p + h * ((s ? -1.f : 1.f) * reach / 8.f));
+				if (q.gap > 2.5f) break;
+				p = q.p; n = q.n;
+				side[s].push_back({ p, n, 0, 0 });
+			}
+		}
+		std::vector<cut::Point> line(side[1].rbegin(), side[1].rend());
+		line.push_back({ hit.p, hit.n, 0, 0 });
+		line.insert(line.end(), side[0].begin(), side[0].end());
+		for (std::size_t i = 0; i < line.size(); ++i) {
+			const float u = float(i) / float(line.size() - 1);
+			const float prof = std::pow(std::max(0.f, std::sin(3.14159f * std::pow(u, 0.9f))), 0.8f);
+			line[i].w = half * prof;
+			line[i].d = depth * std::sqrt(prof);
+		}
+		const cut::MeshView m{ d.pos.data(), d.nrm.data(), d.pos.size(), d.idx.data(), d.idx.size() / 3 };
+		{
+			std::vector<std::uint32_t> all(m.tris);
+			for (std::uint32_t t = 0; t < m.tris; ++t) all[t] = t;
+			for (auto& p : line) p.d = std::min(p.d, 0.6f * cut::Thickness(m, all, p.p - p.n * 0.05f, p.n * -1.f, 20.f));
+		}
+		std::vector<cut::Cut> cuts;
+		if (dent <= 0.f || half > 0.f) cuts.push_back(cut::Shape(line, 7));
+		std::vector<cut::Dent> dents;
+		if (dent > 0.f) dents.push_back({ hit.p, hit.n, 4.5f, dent });
+		const cut::Result r = cut::Build(m, cuts, dents);
+
+		float length = 0.f, deep = 0.f;
+		if (!cuts.empty())
+			for (std::size_t i = 0; i < cuts[0].pts.size(); ++i) {
+				if (i) length += len(cuts[0].pts[i].p - cuts[0].pts[i - 1].p);
+				deep = std::max(deep, cuts[0].pts[i].d);
+			}
+		std::printf("cut: %.1f units (%.1f cm) long, up to %.2f units (%.1f mm) wide, %.2f units deep; %zu triangles reworked into %zu, walls %zu\n",
+			length, length / 0.7f, 2.f * half, 2.f * half / 0.07f, deep, r.gone.size(), r.skin.size() / 3, r.walls.size() / 3);
+
+		// everything as the game draws it
+		std::vector<V3> P, C;
+		std::vector<std::uint32_t> I;
+		std::size_t g = 0;
+		for (std::uint32_t t = 0; t < m.tris; ++t) {
+			if (g < r.gone.size() && r.gone[g] == t) { ++g; continue; }
+			for (int k = 0; k < 3; ++k) { P.push_back(d.pos[d.idx[t * 3 + k]]); C.push_back(V3{ 0.80f, 0.62f, 0.52f }); }
+		}
+		const std::size_t madeAt = P.size() / 3;
+		for (auto& v : r.skin) { P.push_back(v.pos); C.push_back(V3{ 0.80f, 0.62f, 0.52f }); }
+		const std::size_t wallAt = P.size() / 3;
+		for (auto& v : r.walls) {
+			P.push_back(v.pos);
+			const float t = std::clamp(v.u / 1.2f, 0.f, 1.f);
+			C.push_back(V3{ 0.16f, 0.012f, 0.012f } * (1.f - t) + V3{ 0.045f, 0.003f, 0.004f } * t);
+		}
+		for (std::uint32_t i = 0; i < P.size(); ++i) I.push_back(i);
+
+		// rays from outside into the opening, up to 60 degrees off straight across the cut and 30 along it: each must end on the front of a wall or
+		// of the skin. A miss or the back of a face is a hole you could see through.
+		int bad = 0;
+		if (!cuts.empty()) {
+			std::vector<std::uint32_t> close;
+			for (std::uint32_t t = 0; t < P.size() / 3; ++t) if (len(P[t * 3] - hit.p) < reach * 1.4f + 6.f) close.push_back(t);
+			std::uint32_t rs = 12345;
+			auto rnd = [&] { rs ^= rs << 13; rs ^= rs >> 17; rs ^= rs << 5; return float(rs % 100000u) / 100000.f; };
+			int wall = 0, skin = 0, back = 0, miss = 0, other = 0;
+			const auto& cp = cuts[0].pts;
+			const float wind = [&] { const auto t = hit.tri; return dot(cross(d.pos[d.idx[t * 3 + 1]] - d.pos[d.idx[t * 3]], d.pos[d.idx[t * 3 + 2]] - d.pos[d.idx[t * 3]]), hit.n) < 0.f ? -1.f : 1.f; }();
+			for (int k = 0; k < 20000; ++k) {
+				const std::size_t i = std::min(cp.size() - 2, std::size_t(rnd() * float(cp.size() - 1)));
+				const float f = rnd();
+				const V3 c = cp[i].p + (cp[i + 1].p - cp[i].p) * f, n = norm(cp[i].n + (cp[i + 1].n - cp[i].n) * f), t = norm(cp[i + 1].p - cp[i].p), x = cross(n, t);
+				const float w = cp[i].w + (cp[i + 1].w - cp[i].w) * f;
+				const V3 at = c + x * (w * 0.9f * (2.f * rnd() - 1.f));
+				const float tilt = 1.7f * std::sqrt(rnd()), az = 6.2831853f * rnd();
+				// (less along the cut: there a flat look along the slit rightly passes out over the curve of a limb)
+				const V3 dir = norm(n * -1.f + t * (0.35f * tilt * std::cos(az)) + x * (tilt * std::sin(az)));
+				const V3 eye = at - dir * 3.f;
+				float best = 1e9f;
+				int bt = -1;
+				bool front = false;
+				for (auto q : close) {
+					const V3 a = P[q * 3], e1 = P[q * 3 + 1] - a, e2 = P[q * 3 + 2] - a, h = cross(dir, e2);
+					const float det = dot(e1, h);
+					if (std::fabs(det) < 1e-10f) continue;
+					const V3 s = eye - a;
+					const float u = dot(s, h) / det;
+					if (u < 0.f || u > 1.f) continue;
+					const V3 y = cross(s, e1);
+					const float v = dot(dir, y) / det;
+					if (v < 0.f || u + v > 1.f) continue;
+					const float z = dot(e2, y) / det;
+					if (z > 0.f && z < best) { best = z; bt = int(q); front = dot(cross(e1, e2), dir) * wind < 0.f; }
+				}
+				if (bt < 0) ++miss;
+				else if (std::size_t(bt) < madeAt && best < 2.9f) ++other;   // the eye was behind another part of the body
+				else if (!front) ++back;
+				else if (std::size_t(bt) >= wallAt) ++wall;
+				else ++skin;
+			}
+			bad = miss + back;
+			std::printf("rays into the opening: %d on the walls, %d on the skin, %d on the back of a face, %d through (%d not looked at: another part of the body in the way)\n", wall, skin, back, miss, other);
+		}
+		// a round trip through the game's vertex format (full precision, skinned): positions and weights survive
+		{
+			cut::Layout L{ 40, true, 16, 20, 24, -1, 28 };
+			std::vector<std::uint8_t> raw(d.pos.size() * L.stride, 0), one(L.stride);
+			for (std::size_t v = 0; v < d.pos.size(); ++v) {
+				std::uint8_t* q = &raw[v * L.stride];
+				std::memcpy(q, &d.pos[v], 12);
+				for (int k = 0; k < 3; ++k) q[20 + k] = std::uint8_t(std::lround(((&d.nrm[v].x)[k] + 1.f) * 127.5f));
+				const std::uint16_t w[4] = { cut::ToHalf(0.6f), cut::ToHalf(0.4f), 0, 0 };
+				std::memcpy(q + 28, w, 8);
+				q[36] = std::uint8_t(v % 50); q[37] = std::uint8_t(50 + v % 50);
+			}
+			float worst = 0.f;
+			for (const auto* set : { &r.skin, &r.walls })
+				for (auto& v : *set) {
+					cut::Pack(raw.data(), L, &d.idx[v.tri * 3], v, set == &r.walls, one.data());
+					float sum = 0.f;
+					for (int k = 0; k < 4; ++k) { std::uint16_t h; std::memcpy(&h, &one[28 + k * 2], 2); sum += cut::FromHalf(h); }
+					worst = std::max(worst, std::fabs(sum - 1.f));
+				}
+			std::printf("game vertices: bone weights add up to 1 within %.4f\n", worst);
+			if (worst > 0.005f) ++bad;
+		}
+		WriteObj(out + "_cut.obj", P, I, &C);
+		const V3 up = std::fabs(hit.n.z) > 0.9f ? V3{ 0, 1, 0 } : V3{ 0, 0, 1 };
+		const V3 rt = norm(cross(hit.n, up));
+		Img front(900, 700), slant(900, 700), close(900, 700);
+		Render(front, hit.p + hit.n * 30.f, hit.p, up, 0.42f, P, I, C);
+		Render(slant, hit.p + (hit.n * 0.75f + rt * 0.55f + up * 0.35f) * 24.f, hit.p, up, 0.42f, P, I, C);
+		Render(close, hit.p + (hit.n * 0.9f + up * 0.35f + rt * 0.15f) * 7.f, hit.p, up, 0.42f, P, I, C);
+		front.Save(out + "_front.ppm");
+		slant.Save(out + "_slant.ppm");
+		close.Save(out + "_close.ppm");
+		return bad ? 2 : 0;
+	}
+}
+
 int main(int argc, char** argv)
 {
+	if (argc >= 4 && std::string(argv[1]) == "--slash") {
+		Dump d;
+		const std::string in = argv[2];
+		if (in == "test") MakeTest(d);
+		else if (in.ends_with(".obj") ? !ReadObj(argv[2], d) : !Read(argv[2], d)) { std::printf("could not read %s\n", argv[2]); return 1; }
+		auto arg = [&](int i, float def) { return argc > i ? float(std::atof(argv[i])) : def; };
+		if (argc > 9) {   // where to strike: a point and the swing's direction
+			d.hit = V3{ arg(7, 0), arg(8, 0), arg(9, 0) };
+			d.dir = norm(V3{ arg(10, 1), arg(11, 0), arg(12, 0) });
+		}
+		return Slash(d, argv[3], arg(4, 0.22f), arg(5, 2.f), arg(6, 0.f));
+	}
 	if (argc < 3) {
 		std::printf("usage: gore_offline <RealBlood_goreN.bin> <out prefix>\n       gore_offline --test <out prefix>\n");
 		return 1;

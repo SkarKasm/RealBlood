@@ -11,13 +11,18 @@
 #include "Gore.h"
 #include "PrecisionAPI.h"
 #include "WoundShader.h"
+#include "CutDraw.h"
+#include "gore/cutmesh.h"
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <xmmintrin.h>
 #include <deque>
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <cstring>
@@ -55,6 +60,11 @@ namespace RB::Bodies
 			bool          voxelGore = false;      // voxel gore (Gore.h): bodies voxelised and cut on a worker thread
 			float         voxelCm = 0.5f;          // voxel size, cm
 			int           voxelBodies = 8;         // most bodies voxelised at once       // debug: write the first wounded body pieces + the real hit for the offline voxel gore tool
+			bool          drawCuts = true;         // sword cuts open the skin for real (CutDraw.h); off: painted only
+			float         cutWidth = 0.32f;        // how far a cut gapes (1 = as wide as the painted slash)
+			float         cutDepth = 2.0f;         // how deep it goes in the middle, game units
+			bool          armourDents = true;      // heavy armour dents, and is cut through the likelier the lower the victim's health
+			float         dentDepth = 0.45f;       // game units
 			float         dropScale = 1.0f;       // size of the drawn drops
 			// colour of the drawn drops (their effect shader is unlit, so it is set dark to sit with the lit wounds)
 			float         dropR = 0.26f, dropG = 0.017f, dropB = 0.013f;
@@ -128,6 +138,11 @@ namespace RB::Bodies
 					else if (k == "bVoxelGore") s.voxelGore = std::stoi(v) != 0;
 					else if (k == "fVoxelSizeCm") s.voxelCm = std::stof(v);
 					else if (k == "uMaxVoxelBodies") s.voxelBodies = std::stoi(v);
+					else if (k == "bDrawCuts") s.drawCuts = std::stoi(v) != 0;
+					else if (k == "fCutWidth") s.cutWidth = std::clamp(std::stof(v), 0.05f, 2.f);
+					else if (k == "fCutDepth") s.cutDepth = std::clamp(std::stof(v), 0.2f, 6.f);
+					else if (k == "bArmourDents") s.armourDents = std::stoi(v) != 0;
+					else if (k == "fDentDepth") s.dentDepth = std::clamp(std::stof(v), 0.05f, 2.f);
 					else if (k == "fDropScale") s.dropScale = std::stof(v);
 					else if (k == "fDropBrightness") s.dropBrightness = std::stof(v);
 					else if (k == "fDropRed") s.dropR = std::stof(v);
@@ -300,7 +315,7 @@ namespace RB::Bodies
 			std::vector<Splat>                        pendingSplats;
 			struct Mark { RunPoint a, b; float w; bool cut; };
 			std::vector<Mark>                         pending;  // cuts waiting for the sheet
-			struct CutLine { std::vector<RunPoint> pts; std::vector<float> w; };
+			struct CutLine { std::vector<RunPoint> pts; std::vector<float> w; bool open = false; };   // open: the skin is really cut there
 			std::vector<CutLine>                      pendingCuts;   // whole cuts waiting for the sheet (one gash each)
 			struct Crater { std::int32_t tri; V3 bc; float r; };
 			std::vector<Crater>                       pendingCraters;
@@ -913,6 +928,7 @@ namespace RB::Bodies
 			int                                 dx0 = kSheetN, dy0 = kSheetN, dx1 = -1, dy1 = -1;
 			bool                                dyn = false;
 			bool                                partLogged = false;
+			bool                                noTrench = false;     // the cut being painted is open for real: no painted depth
 			bool                                woundTried = false;   // the wound layer is laid the first time a wound gets depth
 			~Sheet()
 			{
@@ -1468,7 +1484,7 @@ namespace RB::Bodies
 				}
 			}
 			// the depth: one clean trench along the whole cut, narrower than the dark line, pointed with it
-			{
+			if (!sh.noTrench) {
 				const float taper = std::clamp(wHere / 0.6f, 0.2f, 1.f);
 				const float rsD = std::max(0.6f, rs0 * 0.7f * taper) * (0.9f + 0.2f * VNoise(along / 90.f, 5.1f));
 				if (d < rsD) {
@@ -2947,6 +2963,8 @@ namespace RB::Bodies
 			return len(a + ab * t - p);
 		}
 
+#include "BodyCuts.inl"
+
 		bool WoundAt(RE::BSTriShape* tri, const V3& o, const V3& cutAxis, float H, float width, const V3& dir, bool a_cut, float a_maxGap, DecalData* d)
 		{
 			std::scoped_lock l(g_lock);
@@ -3066,6 +3084,7 @@ namespace RB::Bodies
 							const float prof = std::pow(std::max(0.f, std::sin(3.14159f * std::pow(u, 0.9f))), 0.8f);
 							cl.w.push_back((0.62f * prof + 0.02f) * std::clamp(width / 18.f, 0.6f, 1.5f));
 						}
+						cl.open = OpenCut(b, cl, width > 26.f);
 						if (n >= 2) b.pendingCuts.push_back(std::move(cl));
 						else b.pending.push_back({ line[0], line[0], 0.62f * std::clamp(width / 18.f, 0.6f, 1.5f), true });
 					}
@@ -4196,6 +4215,11 @@ namespace RB::Bodies
 			const float up = q.z - P3(victim->GetPosition()).z;
 			Dbg("{}: wound on '{}' at bone '{}' ({:.0f} up from the feet, {:.1f} units from the contact)", why, piece->name.c_str(), BoneAt(*b, tri), up, dist);
 			if (s.dumpGore) DumpGore(*b, tri, bc, q, vel, n, heavy, blade, why);
+			// metal takes the blow (a dent, no blood) until the victim is weak enough for a blade to go through
+			if (float weak = 0.f; s.armourDents && PieceToCut(*b) && IsHeavyArmourPiece(victim, piece)) {
+				bool first = false;
+				if (ArmourHolds(victim, *b, blade, weak, first) && (!first || DentAt(*b, tri, bc, heavy, weak))) return true;
+			}
 			if (Gore::Enabled()) {
 				// skin, clothes and light armour are cut where they were hit; heavy armour dents (later), and only
 				// skin showing close under it (a gap at the neck or a joint) is cut
@@ -6359,6 +6383,7 @@ namespace RB::Bodies
 			spdlog::info("arrows: hooked the arrow impact (point and flight of every arrow that hits someone)");
 		}
 		WoundShader::SetParams(s.woundUnits, s.woundDepth);
+		if (s.drawCuts && REL::Module::IsAE()) CutDraw::Install();
 		if (!WoundShader::Active())
 			if (auto* rd = RE::BSGraphics::Renderer::GetRendererData(); rd && rd->forwarder && rd->context)
 				WoundShader::LateHook(rd->forwarder, rd->context);
@@ -6634,7 +6659,9 @@ namespace RB::Bodies
 				std::size_t done = 0;
 				while (done < b.pendingCuts.size() && (cutsThisFrame == 0 || FrameLeft() > 0.0)) {
 					auto& c = b.pendingCuts[done++];
+					b.sheet->noTrench = c.open;
 					PaintCut(b, c.pts, c.w, 0, c.pts.size() - 1);
+					b.sheet->noTrench = false;
 					++cutsThisFrame;
 				}
 				b.pendingCuts.erase(b.pendingCuts.begin(), b.pendingCuts.begin() + std::ptrdiff_t(done));
@@ -6710,6 +6737,7 @@ namespace RB::Bodies
 		g_prof.Mark("hops+mirrors");
 		StepDrops(a_dt);
 		g_prof.Mark("drops");
+		UpdateCutPieces();
 		UpdateCapRings();
 		g_prof.Mark("cap rings");
 		StepStumpRetries();
