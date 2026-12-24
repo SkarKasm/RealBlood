@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -277,9 +278,29 @@ namespace
 		return best;
 	}
 
+	// Skins with model-space normal maps carry no normals: worked out from the triangles, corners at the same place
+	// sharing one, as RealBlood.dll does (RestNormals in BodyCuts.inl). True when it had to.
+	bool FillNormals(Dump& d)
+	{
+		std::size_t have = 0;
+		for (auto& n : d.nrm) have += len(n) > 0.5f;
+		if (have * 10 >= d.nrm.size() * 9) return false;
+		std::map<std::array<float, 3>, std::uint32_t> at;
+		std::vector<std::uint32_t> weld(d.pos.size());
+		for (std::uint32_t v = 0; v < d.pos.size(); ++v) weld[v] = at.try_emplace({ d.pos[v].x, d.pos[v].y, d.pos[v].z }, v).first->second;
+		std::fill(d.nrm.begin(), d.nrm.end(), V3{ 0, 0, 0 });
+		for (std::size_t t = 0; t + 2 < d.idx.size(); t += 3) {
+			const V3 n = cross(d.pos[d.idx[t + 1]] - d.pos[d.idx[t]], d.pos[d.idx[t + 2]] - d.pos[d.idx[t]]);
+			for (int k = 0; k < 3; ++k) { auto& q = d.nrm[weld[d.idx[t + k]]]; q = q + n; }
+		}
+		for (std::size_t v = 0; v < d.nrm.size(); ++v) d.nrm[v] = weld[v] == v ? norm(d.nrm[v]) : d.nrm[weld[v]];
+		return true;
+	}
+
 	int Slash(Dump& d, const std::string& out, float half, float depth, float dent)
 	{
 		using namespace rbgore;
+		if (FillNormals(d)) std::printf("the piece carries no normals: worked out from its triangles\n");
 		std::printf("'%s': %zu verts, %zu tris\n", d.piece.c_str(), d.pos.size(), d.idx.size() / 3);
 		// walked along the skin from the hit both ways, as the game does (8 steps a side, a slight bend)
 		const float reach = 0.27f * 40.f;
@@ -309,7 +330,11 @@ namespace
 		{
 			std::vector<std::uint32_t> all(m.tris);
 			for (std::uint32_t t = 0; t < m.tris; ++t) all[t] = t;
-			for (auto& p : line) p.d = std::min(p.d, 0.6f * cut::Thickness(m, all, p.p - p.n * 0.05f, p.n * -1.f, 20.f));
+			const std::size_t walked = line.size();
+			line = cut::Stroke(line, side[1].size(), m, all);
+			if (line.size() != walked) std::printf("the line meets an edge or a fold: %zu of its %zu points kept\n", line.size(), walked);
+			if (line.empty()) { std::printf("too short to open: painted only\n"); return 0; }
+			cut::Fit(line, m, all, 20.f);
 		}
 		std::vector<cut::Cut> cuts;
 		if (dent <= 0.f || half > 0.f) cuts.push_back(cut::Shape(line, 7));
@@ -352,7 +377,8 @@ namespace
 			for (std::uint32_t t = 0; t < P.size() / 3; ++t) if (len(P[t * 3] - hit.p) < reach * 1.4f + 6.f) close.push_back(t);
 			std::uint32_t rs = 12345;
 			auto rnd = [&] { rs ^= rs << 13; rs ^= rs >> 17; rs ^= rs << 5; return float(rs % 100000u) / 100000.f; };
-			int wall = 0, skin = 0, back = 0, miss = 0, other = 0;
+			int wall = 0, skin = 0, back = 0, miss = 0, other = 0, bWall = 0, bCut = 0, bWhole = 0;
+			float bDeep = 0.f;
 			const auto& cp = cuts[0].pts;
 			const float wind = [&] { const auto t = hit.tri; return dot(cross(d.pos[d.idx[t * 3 + 1]] - d.pos[d.idx[t * 3]], d.pos[d.idx[t * 3 + 2]] - d.pos[d.idx[t * 3]]), hit.n) < 0.f ? -1.f : 1.f; }();
 			for (int k = 0; k < 20000; ++k) {
@@ -383,12 +409,13 @@ namespace
 				}
 				if (bt < 0) ++miss;
 				else if (std::size_t(bt) < madeAt && best < 2.9f) ++other;   // the eye was behind another part of the body
-				else if (!front) ++back;
+				else if (!front) { ++back; ++(std::size_t(bt) >= wallAt ? bWall : std::size_t(bt) >= madeAt ? bCut : bWhole); bDeep += best - 3.f; }
 				else if (std::size_t(bt) >= wallAt) ++wall;
 				else ++skin;
 			}
 			bad = miss + back;
 			std::printf("rays into the opening: %d on the walls, %d on the skin, %d on the back of a face, %d through (%d not looked at: another part of the body in the way)\n", wall, skin, back, miss, other);
+			if (back) std::printf("  backs seen: %d of walls, %d of reworked skin, %d of whole triangles; on average %.2f units past the surface\n", bWall, bCut, bWhole, bDeep / float(back));
 		}
 		// a round trip through the game's vertex format (full precision, skinned): positions and weights survive
 		{

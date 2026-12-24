@@ -239,7 +239,7 @@
 				hi = { std::max(hi.x, c.p.x), std::max(hi.y, c.p.y), std::max(hi.z, c.p.z) };
 				line.push_back(c);
 			}
-			// no deeper than a good half of what is there (a wrist, a hand)
+			const auto t0 = std::chrono::steady_clock::now();
 			const auto m = p->mesh->View();
 			const float far = s.cutDepth * 1.4f / 0.6f;
 			std::vector<std::uint32_t> close;
@@ -247,7 +247,12 @@
 				const gore::V3 a = m.pos[m.idx[t * 3]];
 				if (a.x > lo.x - far - 3.f && a.x < hi.x + far + 3.f && a.y > lo.y - far - 3.f && a.y < hi.y + far + 3.f && a.z > lo.z - far - 3.f && a.z < hi.z + far + 3.f) close.push_back(t);
 			}
-			for (auto& c : line) c.d = std::min(c.d, 0.6f * rbgore::cut::Thickness(m, close, c.p - c.n * 0.05f, c.n * -1.f, far));
+			// one clean stroke (not over the edge of a sleeve or on to another layer), no deeper than there is room for
+			const auto walked = line.size();
+			line = rbgore::cut::Stroke(std::move(line), cl.hit, m, close);
+			rbgore::cut::Fit(line, m, close, far);
+			Dbg("cuts: '{}' {} of the line's {} points opened, worked out in {:.2f} ms", p->mesh->name, line.size(), walked,
+				std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 			auto cut = rbgore::cut::Shape(line, b.rng.s);
 			if (cut.pts.empty()) return false;
 			if (p->cuts.size() >= kMaxCuts) p->cuts.erase(p->cuts.begin());

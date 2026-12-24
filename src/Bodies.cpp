@@ -315,7 +315,7 @@ namespace RB::Bodies
 			std::vector<Splat>                        pendingSplats;
 			struct Mark { RunPoint a, b; float w; bool cut; };
 			std::vector<Mark>                         pending;  // cuts waiting for the sheet
-			struct CutLine { std::vector<RunPoint> pts; std::vector<float> w; bool open = false; };   // open: the skin is really cut there
+			struct CutLine { std::vector<RunPoint> pts; std::vector<float> w; bool open = false; std::size_t hit = 0; };   // open: the skin is really cut there; hit: the point that was struck
 			std::vector<CutLine>                      pendingCuts;   // whole cuts waiting for the sheet (one gash each)
 			struct Crater { std::int32_t tri; V3 bc; float r; };
 			std::vector<Crater>                       pendingCraters;
@@ -3078,6 +3078,7 @@ namespace RB::Bodies
 						// one cut, painted whole (pointed at both ends, widest in the middle)
 						Body::CutLine cl;
 						cl.pts = line;
+						cl.hit = pts[1].size();
 						for (int i = 0; i < n; ++i) {
 							const float u = float(i) / float(std::max(1, n - 1));
 							// pointed at both ends, a little fuller just before the middle (where the blade bit deepest)

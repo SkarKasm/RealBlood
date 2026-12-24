@@ -11,6 +11,7 @@
 // Everything made is a point on one of the mesh's own triangles (barycentric) plus an offset: it takes that
 // triangle's bone weights, and so moves with the body in the game's own skinning.
 #include "gorecore.h"
+#include "slash.h"
 
 #include <algorithm>
 #include <array>
@@ -93,6 +94,10 @@ namespace rbgore
 			return c;
 		}
 
+		// Clothes are often two sheets, the cloth and its lining a hair behind it: whatever lies this close under the skin is
+		// cut with it. (Beyond it, a layer is something the cut must stop short of.)
+		constexpr float kLining = 0.5f;
+
 		// how far from a in direction d (unit) the mesh is met from inside, at most far
 		inline float Thickness(const MeshView& m, const std::vector<std::uint32_t>& tris, V3 a, V3 d, float far)
 		{
@@ -109,9 +114,111 @@ namespace rbgore
 				const float v = dot(d, q) / det;
 				if (v < 0.f || u + v > 1.f) continue;
 				const float t2 = dot(e2, q) / det;
-				if (t2 > 0.15f && t2 < best) best = t2;
+				if (t2 > kLining && t2 < best) best = t2;
 			}
 			return best;
+		}
+
+		// The part of a walked line that is one clean stroke on one surface, out from the hit both ways. The walk goes to the
+		// nearest skin at every step, so at the open edge of a piece it piles up on the rim, and at a fold or a hem it hops
+		// to another layer: the stroke ends there instead, drawn to a point again. Empty when too little is left to open.
+		inline std::vector<Point> Stroke(std::vector<Point> line, std::size_t hit, const MeshView& m, const std::vector<std::uint32_t>& tris)
+		{
+			const std::size_t n = line.size();
+			if (n < 3 || hit >= n) return {};
+			std::vector<float> steps;
+			for (std::size_t i = 0; i + 1 < n; ++i) steps.push_back(len(line[i + 1].p - line[i].p));
+			std::nth_element(steps.begin(), steps.begin() + std::ptrdiff_t(steps.size() / 2), steps.end());
+			const float step = steps[steps.size() / 2];
+			// the skin facing n nearest to q, if any is within gap
+			std::vector<std::uint32_t> close;
+			auto skinAt = [&](V3 q, V3 n, float gap, V3* at, V3* nAt) {
+				float best = gap * gap;
+				bool found = false;
+				for (auto t : close) {
+					const std::uint32_t* i = &m.idx[t * 3];
+					const V3 p = ClosestOnTri(q, m.pos[i[0]], m.pos[i[1]], m.pos[i[2]]), r = q - p;
+					if (const float d2 = dot(r, r); d2 < best) {
+						const V3 sn = norm(m.nrm[i[0]] + m.nrm[i[1]] + m.nrm[i[2]]);
+						V3 f = norm(cross(m.pos[i[1]] - m.pos[i[0]], m.pos[i[2]] - m.pos[i[0]]));
+						if (dot(f, sn) < 0.f) f = f * -1.f;
+						if (dot(f, n) < 0.4f) continue;
+						best = d2;
+						found = true;
+						if (at) { *at = p; *nAt = sn; }
+					}
+				}
+				return found;
+			};
+			auto gather = [&](V3 mid, float r0) {
+				close.clear();
+				for (auto t : tris) {
+					const V3 a = m.pos[m.idx[t * 3]], b = m.pos[m.idx[t * 3 + 1]], c = m.pos[m.idx[t * 3 + 2]], r = a - mid;
+					const float reach = r0 + std::sqrt(std::max(dot(b - a, b - a), dot(c - a, c - a)));
+					if (dot(r, r) < reach * reach) close.push_back(t);
+				}
+			};
+			auto good = [&](std::size_t i, std::size_t j, V3& dir) {   // from i on to its neighbour j
+				if (dot(line[i].n, line[j].n) < -0.35f) {   // (the walk fell through to the lining: back out onto the cloth)
+					gather(line[j].p, kLining);
+					V3 at, nAt;
+					if (skinAt(line[j].p, line[i].n, kLining, &at, &nAt)) { line[j].p = at; line[j].n = nAt; }
+				}
+				const V3 d = line[j].p - line[i].p;
+				const float l = len(d);
+				if (l < 0.4f * step || l > 2.f * step || dot(line[i].n, line[j].n) < 0.5f) return false;
+				const V3 u = d * (1.f / l);
+				if (len(dir) > 0.5f && dot(u, dir) < 0.6f) return false;
+				// in between: the same skin all the way, not a gap to another layer or the edge of a hem
+				gather(line[i].p + d * 0.5f, 0.65f * l);
+				for (int k = 1; k < 10; ++k)
+					if (!skinAt(line[i].p + d * (0.1f * float(k)), norm(line[i].n + line[j].n), 0.15f * l, nullptr, nullptr)) return false;
+				dir = u;
+				return true;
+			};
+			std::size_t lo = hit, hi = hit;
+			V3 dir{ 0, 0, 0 };
+			while (hi + 1 < n && good(hi, hi + 1, dir)) ++hi;
+			dir = V3{ 0, 0, 0 };
+			while (lo > 0 && good(lo, lo - 1, dir)) --lo;
+			if (lo == 0 && hi == n - 1) return line;
+			if (hi - lo < 2) return {};
+			float w = 0.f, d = 0.f;
+			for (auto& q : line) { w = std::max(w, q.w); d = std::max(d, q.d); }
+			const float part = std::max(0.5f, float(hi - lo) / float(n - 1));   // (a shorter cut is a narrower one)
+			std::vector<Point> out(line.begin() + std::ptrdiff_t(lo), line.begin() + std::ptrdiff_t(hi) + 1);
+			for (std::size_t i = 0; i < out.size(); ++i) {
+				const float u = float(i) / float(out.size() - 1);
+				const float prof = std::pow(std::max(0.f, std::sin(3.14159f * u)), 0.8f);
+				out[i].w = w * part * prof;
+				out[i].d = d * part * std::sqrt(prof);
+			}
+			return out;
+		}
+
+		// no deeper than a good half of what is there (a wrist, a hand, the next layer of a coat), looked for all round
+		// each point: at its lips and half way to its neighbours too
+		inline void Fit(std::vector<Point>& line, const MeshView& m, const std::vector<std::uint32_t>& tris, float far)
+		{
+			std::vector<float> room(line.size(), far);
+			std::vector<std::uint32_t> close;
+			for (std::size_t i = 0; i < line.size(); ++i) {
+				const Point& c = line[i];
+				const Point &a = line[i ? i - 1 : 0], &b = line[std::min(i + 1, line.size() - 1)];
+				const V3 x = norm(cross(c.n, b.p - a.p)) * std::max(c.w, 0.1f);
+				// (only what those looks can meet)
+				const V3 mid = c.p - c.n * (0.5f * far);
+				const float r0 = 0.5f * far + std::max({ c.w, 0.1f, 0.5f * len(c.p - a.p), 0.5f * len(c.p - b.p) }) + 0.1f;
+				close.clear();
+				for (auto t : tris) {
+					const V3 k = m.pos[m.idx[t * 3]], e1 = m.pos[m.idx[t * 3 + 1]] - k, e2 = m.pos[m.idx[t * 3 + 2]] - k, r = k - mid;
+					const float reach = r0 + std::sqrt(std::max(dot(e1, e1), dot(e2, e2)));
+					if (dot(r, r) < reach * reach) close.push_back(t);
+				}
+				for (const V3 q : { c.p, c.p + x, c.p - x, (c.p + a.p) * 0.5f, (c.p + b.p) * 0.5f })
+					room[i] = std::min(room[i], Thickness(m, close, q - c.n * 0.05f, c.n * -1.f, far));
+			}
+			for (std::size_t i = 0; i < line.size(); ++i) line[i].d = std::min(line[i].d, 0.6f * room[i]);
 		}
 
 		namespace detail
@@ -317,26 +424,33 @@ namespace rbgore
 					for (auto& l : live) {
 						if (len(c - l.c) >= rad + l.r + pushed) continue;
 						for (auto& s : l.seg) {
-							if (const V3 cm = c - s.mid; dot(cm, cm) > (rad + s.reach + pushed) * (rad + s.reach + pushed) || dot(sn, s.n) < 0.15f) continue;
+							if (const V3 cm = c - s.mid; dot(cm, cm) > (rad + s.reach + pushed) * (rad + s.reach + pushed)) continue;
+							const float facing = dot(sn, s.n);
+							if (std::fabs(facing) < 0.15f) continue;
+							// the lining: cut out too, without walls of its own
+							const bool lining = facing < 0.f;
+							const Plane thin{ s.pl[5].n, dot(s.pl[5].n, s.mid) + kLining };
+							auto side = [&](int k) -> const Plane& { return k == 5 && lining ? thin : s.pl[k]; };
 							next.clear();
 							for (auto& q : polys) {
 								// what of this piece is inside the prism; nothing: it is left as it is
 								bool apart = false;   // (wholly outside one side: nothing to work out)
 								for (int k = 0; k < 6 && !apart; ++k) {
 									apart = true;
-									for (auto& v : q.v) if (Side(s.pl[k], v.p) < -1e-5f) { apart = false; break; }
+									for (auto& v : q.v) if (Side(side(k), v.p) < -1e-5f) { apart = false; break; }
 								}
 								if (apart) { next.push_back(std::move(q)); continue; }
 								cur = q;
-								for (int k = 0; k < 6 && !cur.v.empty(); ++k) { Split(cur, s.pl[k], k, in, out); std::swap(cur, in); }
+								for (int k = 0; k < 6 && !cur.v.empty(); ++k) { Split(cur, side(k), k, in, out); std::swap(cur, in); }
 								if (cur.v.empty() || Area(cur) < 1e-7f) { next.push_back(q); continue; }
 								changed = true;
 								cur = q;
 								for (int k = 0; k < 6 && !cur.v.empty(); ++k) {
-									Split(cur, s.pl[k], k, in, out);
+									Split(cur, side(k), k, in, out);
 									if (!out.v.empty() && Area(out) > 1e-7f) next.push_back(out);
 									std::swap(cur, in);
 								}
+								if (lining) continue;
 								// its left and right edges are the lips: each hangs its wall
 								for (std::size_t e = 0; e < cur.v.size(); ++e) {
 									if (cur.tag[e] != 0 && cur.tag[e] != 1) continue;
