@@ -6738,6 +6738,7 @@ namespace RB::Bodies
 		StepDrops(a_dt);
 		g_prof.Mark("drops");
 		UpdateCutPieces();
+		g_prof.Mark("cut pieces");
 		UpdateCapRings();
 		g_prof.Mark("cap rings");
 		StepStumpRetries();

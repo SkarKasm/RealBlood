@@ -102,6 +102,7 @@
 
 		std::shared_ptr<const CutMesh> ReadCutMesh(const Body& b)
 		{
+			const auto t0 = std::chrono::steady_clock::now();
 			auto m = std::make_shared<CutMesh>();
 			if (!ReadLayout(b, m->layout)) return nullptr;
 			auto* sp = b.geom->GetGeometryRuntimeData().skinInstance->skinPartition.get();
@@ -117,6 +118,8 @@
 			for (std::uint32_t i = 0; i < sp->numPartitions; ++i) m->gameIB.push_back(parts[i].buffData->indexBuffer);
 			const auto* raw = parts[0].buffData->rawVertexData;
 			m->raw.assign(raw, raw + b.rest.size() * m->layout.stride);
+			spdlog::info("cuts: '{}' copied for the worker: {} vertices, {:.2f} ms on the main thread", m->name, m->pos.size(),
+				std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 			return m;
 		}
 

@@ -5,6 +5,7 @@
 #include <SKSE/SKSE.h>
 
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
@@ -43,6 +44,26 @@ namespace RB::CutDraw
 		bool                 g_curWalls = false;
 		std::uint32_t        g_drawn = 0, g_walled = 0, g_missed = 0;
 
+		// what this costs the render thread (CPU time of the calls only, not the GPU's), logged about every 30 s while
+		// something is cut. The per-object check is timed one time in 64: timing it costs more than doing it.
+		using Clock = std::chrono::steady_clock;
+		struct Cost
+		{
+			std::uint64_t     checks = 0, timed = 0, draws = 0;
+			double            checkUs = 0.0, drawUs = 0.0;
+			Clock::time_point since = Clock::now();
+		} g_cost;
+		double Us(Clock::time_point a) { return std::chrono::duration<double, std::micro>(Clock::now() - a).count(); }
+		void Report()
+		{
+			const double secs = Us(g_cost.since) * 1e-6;
+			if (secs < 30.0) return;
+			const double check = g_cost.timed ? g_cost.checkUs / double(g_cost.timed) : 0.0;
+			spdlog::info("cuts: render thread, last {:.0f} s: {} object checks (about {:.2f} us each, {:.1f} ms in all), {} opened draws ({:.1f} ms in all, CPU only)",
+				secs, g_cost.checks, check, check * double(g_cost.checks) * 1e-3, g_cost.draws, g_cost.drawUs * 1e-3);
+			g_cost = {};
+		}
+
 		void Begin(RE::BSRenderPass* a_pass, bool a_lit)
 		{
 			g_cur.reset();
@@ -66,7 +87,15 @@ namespace RB::CutDraw
 		{
 			static void Setup(RE::BSShader* a_this, RE::BSRenderPass* a_pass, std::uint32_t a_flags)
 			{
-				if (g_any.load(std::memory_order_relaxed)) Begin(a_pass, Shader == 0);
+				if (g_any.load(std::memory_order_relaxed)) {
+					if ((++g_cost.checks & 63) == 0) {
+						const auto t = Clock::now();
+						Begin(a_pass, Shader == 0);
+						g_cost.checkUs += Us(t);
+						++g_cost.timed;
+						if ((g_cost.checks & 4095) == 0) Report();
+					} else Begin(a_pass, Shader == 0);
+				}
 				oSetup(a_this, a_pass, a_flags);
 			}
 			static void Restore(RE::BSShader* a_this, RE::BSRenderPass* a_pass, std::uint32_t a_flags)
@@ -190,6 +219,7 @@ namespace RB::CutDraw
 			spdlog::warn("cuts: a draw of {} indices from {} fits none of the piece's partitions ({} ) - drawn uncut", a_count, a_start, have);
 		}
 		if (!p || !p->changed) { a_orig(a_ctx, a_count, a_start, a_base); return; }
+		const auto t0 = Clock::now();
 		if (p->keepIB) {
 			Buffer*               ib = nullptr;
 			REX::W32::DXGI_FORMAT fmt{};
@@ -201,6 +231,8 @@ namespace RB::CutDraw
 			if (ib) ib->Release();
 		}
 		if (p->skinCount) DrawOurs(ctx, p->skinFirst, p->skinCount);
+		g_cost.drawUs += Us(t0);
+		++g_cost.draws;
 		if (++g_drawn == 1) spdlog::info("cuts: first draw of opened skin ({} of {} indices kept, {} vertices of ours)", p->keepCount, a_count, p->skinCount);
 	}
 
@@ -216,7 +248,9 @@ namespace RB::CutDraw
 	{
 		auto* ctx = static_cast<Context*>(a_ctx);
 		if (const auto* p = Match(ctx, a_count, 0); p && p->wallCount) {
+			const auto t0 = Clock::now();
 			DrawOurs(ctx, p->wallFirst, p->wallCount);
+			g_cost.drawUs += Us(t0);
 			if (++g_walled == 1) spdlog::info("cuts: first draw of a cut's walls ({} vertices)", p->wallCount);
 		}
 	}
