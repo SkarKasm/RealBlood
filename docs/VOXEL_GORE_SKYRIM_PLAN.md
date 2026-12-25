@@ -160,7 +160,7 @@ leave dismemberment to it at first, and only let Real Blood sever what a blade r
 7. **Blood rewired** to the new wounds.
 8. **Later:** severed pieces; then the active ragdolls (HitReact + Jolt) as their own project.
 
-## How milestones 3 and 4 were done (0.9.29)
+## How milestones 3 and 4 were done (0.9.30)
 
 A 0.5 cm voxel cannot show a slash 5 mm wide: the voxel walls came out jagged and wide, with raw flesh showing round
 them. So sword cuts are cut exactly instead (`src/gore/cutmesh.h`): the skin's triangles are split along the sides of the same

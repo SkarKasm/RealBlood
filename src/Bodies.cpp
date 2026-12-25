@@ -2350,9 +2350,45 @@ namespace RB::Bodies
 		}
 
 		std::uint32_t g_beadCount = 0;   // beads alive, all bodies
+		// Our drops, beads and stump rings are the game's particle effects. After Spawn the game copies the model on a
+		// background thread (its clone task) and hands the copy to the effect later. Ending an effect before its copy
+		// arrived let that task find the effect already taken apart: the Dec 20 and Dec 24 crashes, both inside the
+		// game's particle copy code with a few hundred drops about. So an effect still waiting for its model is parked
+		// here, held, and ended only once the model is there (or left to its own short lifetime if it never comes).
+		struct PendingFx { RE::NiPointer<RE::BSTempEffectParticle> fx; float since; };
+		std::vector<PendingFx> g_fxPending;
+		constexpr std::uint32_t kFxPerFrame = 8;     // new particle effects a frame, all kinds together
+		constexpr std::size_t   kFxPendingMax = 48;  // copies still waiting: no new effect while this many are
+		std::uint32_t           g_fxThisFrame = 0;
+		std::uint64_t           g_fxFrameNo = ~0ull;
+		bool CanSpawnFx()
+		{
+			if (g_fxFrameNo != g_frame) { g_fxFrameNo = g_frame; g_fxThisFrame = 0; }
+			if (g_fxThisFrame >= kFxPerFrame || g_fxPending.size() >= kFxPendingMax) return false;
+			++g_fxThisFrame;
+			return true;
+		}
+		void EndFx(RE::BSTempEffectParticle* a_fx)
+		{
+			if (auto* o = a_fx->particleObject.get()) o->GetFlags().set(RE::NiAVObject::Flag::kHidden);
+			a_fx->lifetime = 0.f;
+			a_fx->age = 1.f;
+		}
 		void KillFx(RE::NiPointer<RE::BSTempEffectParticle>& a_fx)
 		{
-			if (a_fx) { a_fx->lifetime = 0.f; a_fx->age = 1.f; a_fx.reset(); }
+			if (!a_fx) return;
+			if (a_fx->particleObject) EndFx(a_fx.get());
+			else g_fxPending.push_back({ a_fx, g_time });
+			a_fx.reset();
+		}
+		// every frame: end the parked effects whose model has arrived
+		void SettleFx()
+		{
+			std::erase_if(g_fxPending, [](PendingFx& p) {
+				if (!p.fx) return true;
+				if (p.fx->particleObject) { EndFx(p.fx.get()); return true; }
+				return g_time - p.since > 10.f || g_time < p.since;   // never came: its own lifetime (2-30 s) ends it
+			});
 		}
 		void Body::Beads::Kill(std::uint32_t a_key)
 		{
@@ -2410,6 +2446,7 @@ namespace RB::Bodies
 						it = b.beads.fx.end();
 					}
 					if (it == b.beads.fx.end()) {
+						if (!CanSpawnFx()) continue;
 						RE::NiPointer<RE::BSTempEffectParticle> fx(RE::BSTempEffectParticle::Spawn(cell, 20.f, kLook[b.kind].model, m, N3(at), scale, 7, nullptr));
 						if (!fx) continue;
 						it = b.beads.fx.emplace(key, fx).first;
@@ -2571,6 +2608,7 @@ namespace RB::Bodies
 			m.entry[0][0] = x.x; m.entry[0][1] = y.x; m.entry[0][2] = z.x;
 			m.entry[1][0] = x.y; m.entry[1][1] = y.y; m.entry[1][2] = z.y;
 			m.entry[2][0] = x.z; m.entry[2][1] = y.z; m.entry[2][2] = z.z;
+			if (!CanSpawnFx()) return;
 			RE::BSTempEffectParticle::Spawn(cell, life, model.c_str(), m, RE::NiPoint3{ at.x, at.y, at.z }, scale, 7, nullptr);
 		}
 		void SpawnSpurt(const V3& at, const V3& dir, float scale) { SpawnModel(g_spurtModel, at, dir, scale * std::sqrt(s.spurtRange), 2.0f, false); }
@@ -2738,7 +2776,7 @@ namespace RB::Bodies
 			auto* cell2 = pc2 ? pc2->GetParentCell() : nullptr;
 			for (auto& d : g_drops) {
 				if (d.age < 0.f || !s.drawDrops || !cell2) {
-					if (d.fx) { d.fx->lifetime = 0.f; d.fx->age = 1.f; d.fx.reset(); }
+					KillFx(d.fx);
 					continue;
 				}
 				const V3 f = norm(d.v);
@@ -2751,7 +2789,7 @@ namespace RB::Bodies
 				m.entry[1][0] = x.y; m.entry[1][1] = f.y; m.entry[1][2] = z.y;
 				m.entry[2][0] = x.z; m.entry[2][1] = f.z; m.entry[2][2] = z.z;
 				const float scale = std::clamp(d.r * 2.0f, 0.6f, 1.4f) * s.dropScale;
-				if (!d.fx && shown < 160) {
+				if (!d.fx && shown < 64 && CanSpawnFx()) {
 					d.fx.reset(RE::BSTempEffectParticle::Spawn(cell2, 6.f, kLook[d.kind].model, m, RE::NiPoint3{ d.p.x, d.p.y, d.p.z }, scale, 7, nullptr));
 				}
 				if (d.fx) {
@@ -5443,6 +5481,7 @@ namespace RB::Bodies
 					auto& fx = r.fx[i];
 					if (fx && fx->age > fx->lifetime - 1.f) KillFx(fx);
 					if (!fx) {
+						if (!CanSpawnFx()) continue;
 						fx.reset(RE::BSTempEffectParticle::Spawn(cell, 30.f, kLook[ringKind].model, m, N3(at), scale, 7, nullptr));
 						if (!fx) continue;
 					}
@@ -6736,6 +6775,7 @@ namespace RB::Bodies
 		DoHops();
 		DoMirrors();
 		g_prof.Mark("hops+mirrors");
+		SettleFx();
 		StepDrops(a_dt);
 		g_prof.Mark("drops");
 		UpdateCutPieces();

@@ -191,7 +191,7 @@ namespace RB
 }
 
 SKSEPluginInfo(
-    .Version = REL::Version{ 0, 9, 27, 0 },
+    .Version = REL::Version{ 0, 9, 30, 0 },
     .Name = "RealBlood"sv,
     .Author = "MrSkarKasm"sv,
     .StructCompatibility = SKSE::StructCompatibility::Independent,
@@ -202,7 +202,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
     SKSE::Init(a_skse);
     RB::SetupLog();
     RB::WoundShader::InstallEarly();
-    SKSE::log::info("Real Blood 0.9.29 loading");
+    SKSE::log::info("Real Blood 0.9.30 loading");
     RB::InstallHooks();
     SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
         if (a_msg->type == SKSE::MessagingInterface::kDataLoaded) { RB::OnDataLoaded(); RB::Bodies::InstallHitSources(); }
