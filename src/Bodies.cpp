@@ -54,7 +54,11 @@ namespace RB::Bodies
 			bool          redSheet = true;      // body blood is a red layer revealed through a mask (not decals)
 			bool          sheetDebugFill = false; // test: the whole red layer visible
 			bool          drops = true;           // blood drops from wounds stain people they land on
-			bool          drawDrops = true;       // drops are visible while they fly / fall
+			bool          drawDrops = true;       // drops are visible while they fly / fall (only with bDropModels)
+			bool          dropModels = false;     // our own drop.nif effects: flying drops, run beads, stump ring beads.
+			                                      // Off since 0.9.31: they were behind crashes in the game's particle code.
+			                                      // The drops still fly unseen and paint where they land; the spray you see
+			                                      // on a hit is the game's own (or Sanguine Symphony's).
 			bool          dumpSheets = false;     // debug: write each blood layer to a TGA every 15 s (slow)
 			bool          dumpGore = false;
 			bool          voxelGore = false;      // voxel gore (Gore.h): bodies voxelised and cut on a worker thread
@@ -180,8 +184,11 @@ namespace RB::Bodies
 					else if (k == "uStainsPerFrame") s.stainsPerFrame = std::max<std::uint32_t>(1, std::stoul(v));
 					else if (k == "bReplaceWorldBlood") s.replaceWorldBlood = std::stoi(v) != 0;
 					else if (k == "bMonsterBlood") s.monsterBlood = std::stoi(v) != 0;
+					else if (k == "bDropModels") s.dropModels = std::stoi(v) != 0;
 				} catch (...) {}
 			}
+			// an old ini's bDrawDrops=1 doesn't bring the models back: only bDropModels=1 does
+			if (!s.dropModels) s.drawDrops = false;
 		}
 
 		// ---- kinds of blood: everything a creature leaks has its colour (the same three Sanguine Symphony has)
@@ -2368,6 +2375,33 @@ namespace RB::Bodies
 			++g_fxThisFrame;
 			return true;
 		}
+		// A cell can be the player's while its 3D isn't there (a load, a door, a fast travel). Spawning an effect into it
+		// then makes the game attach the copy to a stand-in node of its own, and the Dec 25 crash from Nexus (Real Blood
+		// calling into Spawn with drop.nif, then a write into the game's read-only data) fits that. So effects are only
+		// spawned into a cell whose 3D is loaded, with the player in the world and no loading screen up.
+		bool CellTakesFx(RE::TESObjectCELL* a_cell)
+		{
+			if (!a_cell || !a_cell->IsAttached()) return false;
+			auto* ld = a_cell->GetRuntimeData().loadedData;
+			if (!ld || !ld->cell3D) return false;
+			auto* pc = RE::PlayerCharacter::GetSingleton();
+			if (!pc || !pc->Get3D() || pc->GetParentCell() != a_cell) return false;
+			if (auto* ui = RE::UI::GetSingleton(); ui && ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME)) return false;
+			return true;
+		}
+		RE::BSTempEffectParticle* SpawnFx(RE::TESObjectCELL* a_cell, float a_life, const char* a_model, const RE::NiMatrix3& a_m, const RE::NiPoint3& a_at, float a_scale)
+		{
+			if (!CellTakesFx(a_cell) || !CanSpawnFx()) return nullptr;
+			return RE::BSTempEffectParticle::Spawn(a_cell, a_life, a_model, a_m, a_at, a_scale, 7, nullptr);
+		}
+		// our own effects' model, only while the effect still stands in a loaded scene: the game may have taken a
+		// detached effect apart (its cell unloaded), and nothing of it is ours to move then
+		RE::NiAVObject* LiveFxObject(RE::BSTempEffectParticle* a_fx)
+		{
+			if (!a_fx || a_fx->age >= a_fx->lifetime || !CellTakesFx(a_fx->cell)) return nullptr;
+			auto* o = a_fx->particleObject.get();
+			return o && o->parent ? o : nullptr;
+		}
 		void EndFx(RE::BSTempEffectParticle* a_fx)
 		{
 			if (auto* o = a_fx->particleObject.get()) o->GetFlags().set(RE::NiAVObject::Flag::kHidden);
@@ -2446,13 +2480,12 @@ namespace RB::Bodies
 						it = b.beads.fx.end();
 					}
 					if (it == b.beads.fx.end()) {
-						if (!CanSpawnFx()) continue;
-						RE::NiPointer<RE::BSTempEffectParticle> fx(RE::BSTempEffectParticle::Spawn(cell, 20.f, kLook[b.kind].model, m, N3(at), scale, 7, nullptr));
+						RE::NiPointer<RE::BSTempEffectParticle> fx(SpawnFx(cell, 20.f, kLook[b.kind].model, m, N3(at), scale));
 						if (!fx) continue;
 						it = b.beads.fx.emplace(key, fx).first;
 						++g_beadCount;
 					}
-					auto* obj = it->second ? it->second->particleObject.get() : nullptr;
+					auto* obj = LiveFxObject(it->second.get());
 					if (!obj) continue;
 					TintDrop(obj, b.kind);
 					// a bead: a little longer than it is wide, flattened against the skin
@@ -2608,8 +2641,7 @@ namespace RB::Bodies
 			m.entry[0][0] = x.x; m.entry[0][1] = y.x; m.entry[0][2] = z.x;
 			m.entry[1][0] = x.y; m.entry[1][1] = y.y; m.entry[1][2] = z.y;
 			m.entry[2][0] = x.z; m.entry[2][1] = y.z; m.entry[2][2] = z.z;
-			if (!CanSpawnFx()) return;
-			RE::BSTempEffectParticle::Spawn(cell, life, model.c_str(), m, RE::NiPoint3{ at.x, at.y, at.z }, scale, 7, nullptr);
+			SpawnFx(cell, life, model.c_str(), m, RE::NiPoint3{ at.x, at.y, at.z }, scale);
 		}
 		void SpawnSpurt(const V3& at, const V3& dir, float scale) { SpawnModel(g_spurtModel, at, dir, scale * std::sqrt(s.spurtRange), 2.0f, false); }
 
@@ -2789,8 +2821,8 @@ namespace RB::Bodies
 				m.entry[1][0] = x.y; m.entry[1][1] = f.y; m.entry[1][2] = z.y;
 				m.entry[2][0] = x.z; m.entry[2][1] = f.z; m.entry[2][2] = z.z;
 				const float scale = std::clamp(d.r * 2.0f, 0.6f, 1.4f) * s.dropScale;
-				if (!d.fx && shown < 64 && CanSpawnFx()) {
-					d.fx.reset(RE::BSTempEffectParticle::Spawn(cell2, 6.f, kLook[d.kind].model, m, RE::NiPoint3{ d.p.x, d.p.y, d.p.z }, scale, 7, nullptr));
+				if (!d.fx && shown < 64) {
+					d.fx.reset(SpawnFx(cell2, 6.f, kLook[d.kind].model, m, RE::NiPoint3{ d.p.x, d.p.y, d.p.z }, scale));
 				}
 				if (d.fx) {
 					++shown;
@@ -2801,7 +2833,7 @@ namespace RB::Bodies
 						Dbg("drop model: effect {} object {} parent {} children {} hidden {}", (void*)d.fx.get(), (void*)o, o ? (void*)o->parent : nullptr,
 							o && o->AsNode() ? o->AsNode()->GetChildren().size() : 0, o ? o->GetFlags().any(RE::NiAVObject::Flag::kHidden) : false);
 					}
-					if (auto* obj = d.fx->particleObject.get()) {
+					if (auto* obj = LiveFxObject(d.fx.get())) {
 						if (!d.tinted) { TintDrop(obj, d.kind); d.tinted = true; }
 						// motion streak: fast drops read as short red streaks, slow ones as round beads
 						const float sp = len(d.v);
@@ -5481,11 +5513,10 @@ namespace RB::Bodies
 					auto& fx = r.fx[i];
 					if (fx && fx->age > fx->lifetime - 1.f) KillFx(fx);
 					if (!fx) {
-						if (!CanSpawnFx()) continue;
-						fx.reset(RE::BSTempEffectParticle::Spawn(cell, 30.f, kLook[ringKind].model, m, N3(at), scale, 7, nullptr));
+						fx.reset(SpawnFx(cell, 30.f, kLook[ringKind].model, m, N3(at), scale));
 						if (!fx) continue;
 					}
-					auto* obj = fx->particleObject.get();
+					auto* obj = LiveFxObject(fx.get());
 					if (!obj) continue;
 					TintDrop(obj, ringKind);
 					RE::NiMatrix3 ms = m;
