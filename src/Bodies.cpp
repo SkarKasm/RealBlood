@@ -59,6 +59,7 @@ namespace RB::Bodies
 			                                      // Off since 0.9.31: they were behind crashes in the game's particle code.
 			                                      // The drops still fly unseen and paint where they land; the spray you see
 			                                      // on a hit is the game's own (or Sanguine Symphony's).
+			bool          readAhead = true;       // read the meshes of people in a fight near the player on a worker thread
 			bool          dumpSheets = false;     // debug: write each blood layer to a TGA every 15 s (slow)
 			bool          dumpGore = false;
 			bool          voxelGore = false;      // voxel gore (Gore.h): bodies voxelised and cut on a worker thread
@@ -185,6 +186,7 @@ namespace RB::Bodies
 					else if (k == "bReplaceWorldBlood") s.replaceWorldBlood = std::stoi(v) != 0;
 					else if (k == "bMonsterBlood") s.monsterBlood = std::stoi(v) != 0;
 					else if (k == "bDropModels") s.dropModels = std::stoi(v) != 0;
+					else if (k == "bReadAhead") s.readAhead = std::stoi(v) != 0;
 				} catch (...) {}
 			}
 			// an old ini's bDrawDrops=1 doesn't bring the models back: only bDropModels=1 does
@@ -354,10 +356,11 @@ namespace RB::Bodies
 		std::unordered_map<RE::BSTriShape*, std::unique_ptr<Body>> g_bodies;
 		std::uint32_t                                              g_logBudget = 6000;
 
+		thread_local bool t_readWorker = false;   // the read-ahead thread: no debug lines (the budget is the game thread's)
 		template <class... A>
 		void Dbg(spdlog::format_string_t<A...> f, A&&... a)
 		{
-			if (s.debug && g_logBudget) {
+			if (s.debug && g_logBudget && !t_readWorker) {
 				--g_logBudget;
 				spdlog::info(f, std::forward<A>(a)...);
 			}
@@ -439,16 +442,48 @@ namespace RB::Bodies
 		bool PoseBones(Body& b);
 		void PoseTri(Body& b, std::int32_t tri);
 
+		// A piece read ahead of time on the read-ahead thread: everything Build needs from the scene, copied on the
+		// game thread. The worker reads only this and the skin partition (held here); it never touches the scene,
+		// g_bodies, g_reads or g_frame, and the job is made and destroyed on the game thread.
+		struct ReadJob
+		{
+			RE::NiPointer<RE::BSTriShape>     geom;   // held, never read by the worker
+			RE::NiPointer<RE::NiSkinPartition> part;
+			std::string                        name;
+			RE::BSGraphics::VertexDesc         gdesc{};
+			V3                                 worldT{};
+			std::uint32_t                      nBones = 0;
+			std::vector<RE::NiTransform>       M;      // bone world * skin-to-bone, at the time of the copy
+			const void*                        raw = nullptr;
+			std::uint64_t                      hash = 0;
+			std::unique_ptr<Body>              body;
+			bool                               ok = false;
+			double                             ms = 0;
+			std::atomic<bool>                  done{ false };
+		};
+
 		// Reads the skin partition. Bone indices in the vertex data may be global or partition-local:
 		// pick the reading that keeps the mesh's edge lengths closest to the rest pose.
-		bool Build(Body& b)
+		// a_job: run on the read-ahead thread, from the job's copies (no posing at the end: the game thread poses it)
+		bool Build(Body& b, const ReadJob* a_job = nullptr)
 		{
-			auto* g = b.geom.get();
-			auto* si = g->GetGeometryRuntimeData().skinInstance.get();
-			if (!si || !si->skinPartition || !si->skinData || !si->bones)
-				return false;
-			auto* sp = si->skinPartition.get();
-			b.nBones = si->skinData->bones;
+			auto* g = a_job ? nullptr : b.geom.get();
+			RE::NiSkinPartition* sp = nullptr;
+			if (a_job) {
+				sp = a_job->part.get();
+				b.nBones = a_job->nBones;
+				b.M = a_job->M;
+				if (!sp || b.M.size() < b.nBones) return false;
+			} else {
+				auto* si = g->GetGeometryRuntimeData().skinInstance.get();
+				if (!si || !si->skinPartition || !si->skinData || !si->bones)
+					return false;
+				sp = si->skinPartition.get();
+				b.nBones = si->skinData->bones;
+			}
+			const char* gname = a_job ? a_job->name.c_str() : (g->name.c_str() ? g->name.c_str() : "");
+			const auto gdesc = a_job ? a_job->gdesc : g->GetGeometryRuntimeData().vertexDesc;
+			const V3 worldT = a_job ? a_job->worldT : P3(g->world.translate);
 			if (sp->numPartitions == 0 || b.nBones == 0)
 				return false;
 			auto* parts = sp->partitions.data();
@@ -503,8 +538,8 @@ namespace RB::Bodies
 					idx[v][k] = bi[k];
 				}
 			}
-			if (g->AsDynamicTriShape() && DynamicRest(b))
-				Dbg("body '{}': FaceGen head, positions from its morph buffer", g->name.c_str());
+			if (g && g->AsDynamicTriShape() && DynamicRest(b))
+				Dbg("body '{}': FaceGen head, positions from its morph buffer", gname);
 			// broken half floats (NaN/inf) would poison the pose: clean them
 			std::vector<std::uint8_t> badV(nv, 0);
 			std::uint32_t fixed = 0;
@@ -520,7 +555,7 @@ namespace RB::Bodies
 				if (sum <= 1e-6f) { b.w[v] = { 1.f, 0.f, 0.f, 0.f }; ++fixed; }
 				else for (int k = 0; k < 4; ++k) b.w[v][k] /= sum;
 			}
-			if (fixed) Dbg("body '{}': cleaned {} vertices with bad data", g->name.c_str(), fixed);
+			if (fixed) Dbg("body '{}': cleaned {} vertices with bad data", gname, fixed);
 
 			// Several readings are possible (triangle lists local to each partition or global, bone ids
 			// global, partition-local, or from the partition's own weight arrays). Pose each and keep the
@@ -573,7 +608,7 @@ namespace RB::Bodies
 			// that did not collapse, and take small ones too
 			bool stumpPiece = false;
 			{
-				std::string nm = g->name.c_str() ? g->name.c_str() : "";
+				std::string nm = gname;
 				for (auto& ch : nm) ch = char(std::tolower(static_cast<unsigned char>(ch)));
 				stumpPiece = nm.find("gore") != std::string::npos || nm.find("decapitat") != std::string::npos ||
 				             nm.find("stump") != std::string::npos || nm.find(":bone") != std::string::npos;
@@ -618,7 +653,7 @@ namespace RB::Bodies
 				b.w = cands[ci].w;
 				// (only the triangles looked at are posed. A full Pose here did nothing after the first candidate: one pose
 				// a frame, so every later candidate was judged on the first one's positions)
-				if (!PoseBones(b)) continue;
+				if (!a_job && !PoseBones(b)) continue;
 				double err = 0, tot = 0;
 				std::size_t edgesAll = 0, edgesKept = 0;
 				const auto nt = b.mesh.idx.size() / 3;
@@ -641,13 +676,13 @@ namespace RB::Bodies
 				if (rel < best) { best = rel; bi = ci; }
 			}
 			if (cands.empty() || best > 0.15) {
-				Dbg("body '{}': no reading of its skin data poses correctly (best {:.0f}%) - no runs on it", g->name.c_str(), best * 100.0);
+				Dbg("body '{}': no reading of its skin data poses correctly (best {:.0f}%) - no runs on it", gname, best * 100.0);
 				// first vertices, for diagnosis
 				for (std::uint32_t v = 0; v < std::min<std::uint32_t>(nv, 3); ++v)
 					Dbg("  v{} rest ({:.2f} {:.2f} {:.2f}) w ({:.2f} {:.2f} {:.2f} {:.2f}) ids ({} {} {} {})", v, b.rest[v].x, b.rest[v].y, b.rest[v].z,
 						wVB[v][0], wVB[v][1], wVB[v][2], wVB[v][3], idx[v][0], idx[v][1], idx[v][2], idx[v][3]);
 				Dbg("  stride {} desc {:016X} geometry desc {:016X} world ({:.1f} {:.1f} {:.1f})", stride, desc,
-					*reinterpret_cast<const std::uint64_t*>(&g->GetGeometryRuntimeData().vertexDesc), g->world.translate.x, g->world.translate.y, g->world.translate.z);
+					*reinterpret_cast<const std::uint64_t*>(&gdesc), worldT.x, worldT.y, worldT.z);
 				return false;
 			}
 			b.mesh.idx = cands[bi].tris;
@@ -667,9 +702,9 @@ namespace RB::Bodies
 				else for (auto& x : wv) x /= sum;
 			}
 			b.poseFrame = ~0ull;
-			Pose(b);
+			if (!a_job) Pose(b);
 			Dbg("body '{}': {} verts, {} tris, {} bones, {} partitions, {} precision, using '{}' ({:.1f}% edge error)",
-				g->name.c_str(), nv, b.mesh.idx.size() / 3, b.nBones, sp->numPartitions, full ? "full" : "half", cands[bi].name, best * 100.0);
+				gname, nv, b.mesh.idx.size() / 3, b.nBones, sp->numPartitions, full ? "full" : "half", cands[bi].name, best * 100.0);
 
 			// Which bytes hold the texture coordinates? The offset in the vertex description is not always
 			// right for half-precision skinned pieces (0.5.0 read flat garbage there: every stroke a dot).
@@ -680,15 +715,15 @@ namespace RB::Bodies
 				if (hasUV) addOff(oT);
 				addOff(vd.GetAttributeOffset(VF::VA_TEXCOORD0));
 				{
-					auto gd = g->GetGeometryRuntimeData().vertexDesc;
+					auto gd = gdesc;
 					if (gd.HasFlag(VF::VF_UV)) addOff(gd.GetAttributeOffset(VF::VA_TEXCOORD0));
 				}
 				for (std::uint32_t o = 0; o + 4 <= stride; o += 4) addOff(o);
 				{
 					std::string hex;
 					for (std::uint32_t i = 0; i < stride; ++i) hex += fmt::format("{:02X}{}", raw[i], (i % 4 == 3) ? " " : "");
-					Dbg("body '{}': stride {} desc {:016X} geometry desc {:016X} uv@{} v0 [{}]", g->name.c_str(), stride, desc,
-						*reinterpret_cast<const std::uint64_t*>(&g->GetGeometryRuntimeData().vertexDesc), oT, hex);
+					Dbg("body '{}': stride {} desc {:016X} geometry desc {:016X} uv@{} v0 [{}]", gname, stride, desc,
+						*reinterpret_cast<const std::uint64_t*>(&gdesc), oT, hex);
 				}
 				const auto nt = b.mesh.idx.size() / 3;
 				const auto stepT = std::max<std::size_t>(1, nt / 1500);
@@ -735,9 +770,9 @@ namespace RB::Bodies
 						b.uv[v] = { Half(t[0]), Half(t[1]) };
 					}
 					b.uvOK = true;
-					Dbg("body '{}': texture coordinates at +{} (vertex description said +{})", g->name.c_str(), bestOff, oT);
+					Dbg("body '{}': texture coordinates at +{} (vertex description said +{})", gname, bestOff, oT);
 				} else
-					Dbg("body '{}': no believable texture coordinates found", g->name.c_str());
+					Dbg("body '{}': no believable texture coordinates found", gname);
 			}
 
 			// weld by rest position
@@ -2120,6 +2155,121 @@ namespace RB::Bodies
 			auto it = si ? g_reads.find(si->skinPartition.get()) : g_reads.end();
 			if (it != g_reads.end() && it->second.restGrid.start.empty() && it->second.idx.size() == b.mesh.idx.size())
 				it->second.restGrid = std::move(b.restGrid);
+		}
+
+		// ---- read ahead: the pieces of people in a fight near the player are read on a worker thread before the first
+		// hit, into the g_reads cache (not g_bodies, which uMaxBodies limits). The first sword cut read every nearby
+		// piece at once, on the game thread: 30 ms of an 84 ms update. A hit before a read is done reads at once, as
+		// before, so no wound waits on this.
+		struct ReadWorker
+		{
+			std::mutex              m;
+			std::condition_variable cv;
+			std::deque<ReadJob*>    q;
+		};
+		ReadWorker* g_readWorker = nullptr;   // never freed: the thread may outlive static destructors at exit
+		std::vector<std::unique_ptr<ReadJob>> g_readJobs;   // waiting or done, owned by the game thread
+		float g_readScanNext = 0.f;
+
+		void StartReadWorker()
+		{
+			if (g_readWorker) return;
+			g_readWorker = new ReadWorker;
+			std::thread([w = g_readWorker] {
+				t_readWorker = true;
+				for (;;) {
+					ReadJob* j = nullptr;
+					{
+						std::unique_lock lk(w->m);
+						w->cv.wait(lk, [&] { return !w->q.empty(); });
+						j = w->q.front();
+						w->q.pop_front();
+					}
+					const auto t0 = std::chrono::steady_clock::now();
+					try { j->ok = Build(*j->body, j); } catch (...) { j->ok = false; }
+					j->ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+					j->done.store(true, std::memory_order_release);
+				}
+			}).detach();
+		}
+
+		bool OwnLayerName(std::string_view nm)
+		{
+			return nm == "RealBlood Sheet" || nm == "RealBlood Wound" || nm.find("[Ovl") != std::string_view::npos || nm.find("[SOvl") != std::string_view::npos;
+		}
+
+		void StepReadAhead()
+		{
+			if (!s.readAhead) return;
+			// results: into the cache, if the piece still has the mesh that was read
+			for (auto it = g_readJobs.begin(); it != g_readJobs.end();) {
+				auto& j = **it;
+				if (!j.done.load(std::memory_order_acquire)) { ++it; continue; }
+				if (j.ok) {
+					const void* raw = nullptr;
+					std::uint64_t hash = 0;
+					auto* sp = ReadSource(*j.body, raw, hash);
+					if (sp == j.part.get() && raw == j.raw && hash == j.hash) {
+						KeepRead(*j.body);
+						if (j.ms > 2.0) spdlog::info("perf: read ahead '{}' took {:.1f} ms on the worker ({} vertices)", j.name, j.ms, j.body->rest.size());
+					}
+				}
+				it = g_readJobs.erase(it);   // (the job's references let go here, on the game thread)
+			}
+			if (g_time < g_readScanNext || g_readJobs.size() >= 24 || FrameLeft() < 1.0) return;
+			g_readScanNext = g_time + 0.5f;
+			auto* pc = RE::PlayerCharacter::GetSingleton();
+			if (!pc) return;
+			const V3 pp = P3(pc->GetPosition());
+			std::vector<RE::Actor*> actors;
+			if (pc->IsInCombat()) actors.push_back(pc);
+			if (auto* pl = RE::ProcessLists::GetSingleton())
+				for (auto& h : pl->highActorHandles)
+					if (auto a = h.get(); a && !a->IsDead() && a->IsInCombat() && a->Get3D(false) && len(P3(a->GetPosition()) - pp) < 3000.f)
+						actors.push_back(a.get());
+			int added = 0;
+			for (auto* a : actors) {
+				if (added >= 12) break;
+				RE::BSVisit::TraverseScenegraphGeometries(a->Get3D(false), [&](RE::BSGeometry* g) {
+					if (added >= 12) return RE::BSVisit::BSVisitControl::kStop;
+					auto* t = g ? g->AsTriShape() : nullptr;
+					if (!t || t->AsDynamicTriShape() || t->GetFlags().any(RE::NiAVObject::Flag::kHidden) || g_bodies.contains(t))
+						return RE::BSVisit::BSVisitControl::kContinue;
+					if (OwnLayerName(t->name.c_str() ? t->name.c_str() : "")) return RE::BSVisit::BSVisitControl::kContinue;
+					auto* si = t->GetGeometryRuntimeData().skinInstance.get();
+					if (!si || !si->skinData || !si->bones || !si->skinPartition) return RE::BSVisit::BSVisitControl::kContinue;
+					auto* sp = si->skinPartition.get();
+					if (g_reads.contains(sp) || sp->vertexCount > kMaxReadVerts / 4 || sp->vertexCount < 3) return RE::BSVisit::BSVisitControl::kContinue;
+					if (std::any_of(g_readJobs.begin(), g_readJobs.end(), [&](auto& j) { return j->part.get() == sp; }))
+						return RE::BSVisit::BSVisitControl::kContinue;
+					auto j = std::make_unique<ReadJob>();
+					j->body = std::make_unique<Body>();
+					j->body->geom = RE::NiPointer<RE::BSTriShape>(t);
+					j->body->kind = KindOf(t->GetUserData());
+					if (!ReadSource(*j->body, j->raw, j->hash)) return RE::BSVisit::BSVisitControl::kContinue;
+					j->geom = RE::NiPointer<RE::BSTriShape>(t);
+					j->part = RE::NiPointer<RE::NiSkinPartition>(sp);
+					j->name = t->name.c_str() ? t->name.c_str() : "";
+					j->gdesc = t->GetGeometryRuntimeData().vertexDesc;
+					j->worldT = P3(t->world.translate);
+					j->nBones = si->skinData->bones;
+					j->M.resize(j->nBones);
+					for (std::uint32_t i = 0; i < j->nBones; ++i) {
+						auto* bn = si->bones[i];
+						if (!bn) return RE::BSVisit::BSVisitControl::kContinue;
+						j->M[i] = bn->world * si->skinData->boneData[i].skinToBone;
+					}
+					StartReadWorker();
+					{
+						std::scoped_lock lk(g_readWorker->m);
+						g_readWorker->q.push_back(j.get());
+					}
+					g_readWorker->cv.notify_one();
+					g_readJobs.push_back(std::move(j));
+					++added;
+					return RE::BSVisit::BSVisitControl::kContinue;
+				});
+			}
 		}
 
 		// a_stump: a dismemberment mod's stump piece. Those get room past uMaxBodies (the body pieces already
@@ -6642,6 +6792,8 @@ namespace RB::Bodies
 		if (g_addSimple.address())
 			UpdateWorld(a_dt);
 		g_prof.Mark("world");
+		StepReadAhead();
+		g_prof.Mark("read ahead");
 		for (auto& fh : g_faceHits) {
 			Body* b = fh.head && fh.head->parent ? GetBody(fh.head.get()) : nullptr;
 			if (!b || !Pose(*b)) { Dbg("face: head not usable"); continue; }
