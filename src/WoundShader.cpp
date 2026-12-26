@@ -361,6 +361,31 @@ PSOut main(PSIn i)
 			}
 		}
 
+		// The game's pixel shader and constant buffer 13, read back from the context itself and held while ours stand in.
+		// Before 0.9.33 the restore used the pointers last seen bound. Binding ours first let D3D drop its hold on the
+		// game's buffer; when that was its last hold the buffer was freed, and the restore then bound freed memory,
+		// which a later draw (any shader's) could read and crash on inside d3d11.dll.
+		struct SavedPS { void* ps = nullptr; void* cb = nullptr; };
+		using PSGetShader_t = void (*)(void*, void**, void**, std::uint32_t*);
+		using PSGetCB_t = void (*)(void*, std::uint32_t, std::uint32_t, void**);
+		SavedPS SavePS(void* a_ctx)
+		{
+			SavedPS sv;
+			std::uint32_t nci = 0;
+			reinterpret_cast<PSGetShader_t>(VT(a_ctx)[74])(a_ctx, &sv.ps, nullptr, &nci);
+			reinterpret_cast<PSGetCB_t>(VT(a_ctx)[77])(a_ctx, 13, 1, &sv.cb);
+			return sv;
+		}
+		void RestorePS(void* a_ctx, SavedPS& a_sv)
+		{
+			oPSSetShader(a_ctx, a_sv.ps, nullptr, 0);
+			oPSSetCB(a_ctx, 13, 1, &a_sv.cb);
+			using Release_t = std::uint32_t (*)(void*);
+			if (a_sv.ps) reinterpret_cast<Release_t>(VT(a_sv.ps)[2])(a_sv.ps);
+			if (a_sv.cb) reinterpret_cast<Release_t>(VT(a_sv.cb)[2])(a_sv.cb);
+			a_sv = {};
+		}
+
 		// the inside of a cut that is open for real (CutDraw.h): drawn like the piece itself, with our colours
 		void DrawCutWalls(void* a_ctx, std::uint32_t a_count)
 		{
@@ -379,13 +404,11 @@ PSOut main(PSIn i)
 				return;
 			}
 			EnsureCB(a_ctx);
-			void* const game = g_curPS;
-			void* const gameCB = g_curCB13;
+			SavedPS sv = SavePS(a_ctx);
 			oPSSetShader(a_ctx, ps, nullptr, 0);
 			if (g_cb) oPSSetCB(a_ctx, 13, 1, &g_cb);
 			CutDraw::DrawWalls(a_ctx, a_count);
-			oPSSetShader(a_ctx, game, nullptr, 0);
-			oPSSetCB(a_ctx, 13, 1, &gameCB);
+			RestorePS(a_ctx, sv);
 		}
 
 		// ---------------- context hooks ----------------
@@ -449,13 +472,11 @@ PSOut main(PSIn i)
 					if (ps) {
 						++g_nSwapped;
 						EnsureCB(a_ctx);
-						void* const game = g_curPS;
-						void* const gameCB = g_curCB13;
+						SavedPS sv = SavePS(a_ctx);
 						oPSSetShader(a_ctx, ps, nullptr, 0);
 						if (g_cb) oPSSetCB(a_ctx, 13, 1, &g_cb);
 						CutDraw::Issue(a_ctx, a_count, a_start, a_base, oDrawIndexed);
-						oPSSetShader(a_ctx, game, nullptr, 0);
-						oPSSetCB(a_ctx, 13, 1, &gameCB);
+						RestorePS(a_ctx, sv);
 						return;
 					}
 				}

@@ -191,7 +191,7 @@ namespace RB
 }
 
 SKSEPluginInfo(
-    .Version = REL::Version{ 0, 9, 32, 0 },
+    .Version = REL::Version{ 0, 9, 33, 0 },
     .Name = "RealBlood"sv,
     .Author = "MrSkarKasm"sv,
     .StructCompatibility = SKSE::StructCompatibility::Independent,
@@ -201,7 +201,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
     SKSE::Init(a_skse);
     RB::SetupLog();
-    SKSE::log::info("Real Blood 0.9.32 loading");
+    SKSE::log::info("Real Blood 0.9.33 loading");
     // Real Blood is made on Skyrim 1.6 (Anniversary Edition). On 1.5.97 it runs without the parts hooked at addresses
     // known only for 1.6: the wound shader (wounds are flat dark), cut drawing, and the game's decal calls (no world
     // blood, no game hit decals turned into runs). Untested on 1.5.97.
