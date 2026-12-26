@@ -328,7 +328,9 @@ namespace RB::Bodies
 			std::uint64_t                             bonesFrame = ~0ull;    // M posed this frame (PoseBones)
 			std::unordered_map<std::uint64_t, RunPoint> mirLast;
 			int                                       kind = kRed;   // its blood
-			struct Splat { std::int32_t tri; V3 bc; V3 vel; float r; int kind; };
+			// seed: the satellites' random numbers, drawn once when queued, so a splat painted over two frames keeps its
+			// pattern; stage: the next stamp to paint (0 the splat itself, then each satellite)
+			struct Splat { std::int32_t tri; V3 bc; V3 vel; float r; int kind; std::uint32_t seed = 0; std::uint8_t stage = 0; };
 			std::vector<Splat>                        pendingSplats;
 			struct Mark { RunPoint a, b; float w; bool cut; };
 			std::vector<Mark>                         pending;  // cuts waiting for the sheet
@@ -2756,24 +2758,34 @@ namespace RB::Bodies
 		void PaintSplat(Body& b, std::int32_t tri, const V3& bc, const V3& vel, float r, int kind = -1)
 		{
 			if (tri < 0) return;
-			if (b.pendingSplats.size() < 4000) b.pendingSplats.push_back({ tri, bc, vel, r, kind < 0 ? b.kind : kind });
+			if (b.pendingSplats.size() < 4000) {
+				b.rng();
+				b.pendingSplats.push_back({ tri, bc, vel, r, kind < 0 ? b.kind : kind, b.rng.s | 1u, 0 });
+			}
 			if (!b.sheet) b.wantSheet = true;
 		}
 
-		void PaintSplatNow(Body& b, std::int32_t tri, const V3& bc, const V3& vel, float r, int kind)
+		// paints the splat's stamps from sp.stage on, checking the clock between stamps (one splat is up to about nine
+		// stamps); true when it is finished, false when the time ran out (sp.stage says where to go on)
+		bool PaintSplatNow(Body& b, Body::Splat& sp, std::chrono::steady_clock::time_point a_until)
 		{
+			const std::int32_t tri = sp.tri;
+			const V3& bc = sp.bc;
+			const V3& vel = sp.vel;
+			const float r = sp.r;
+			const int kind = sp.kind;
 			auto* sh = b.sheet.get();
-			if (!sh || tri < 0 || std::size_t(tri) * 3 + 2 >= b.mesh.idx.size()) return;
+			if (!sh || tri < 0 || std::size_t(tri) * 3 + 2 >= b.mesh.idx.size()) return true;
 			const auto i0 = b.mesh.idx[tri * 3], i1 = b.mesh.idx[tri * 3 + 1], i2 = b.mesh.idx[tri * 3 + 2];
 			// world <-> uv on this triangle (posed)
 			const V3 e1 = b.mesh.pos[i1] - b.mesh.pos[i0], e2 = b.mesh.pos[i2] - b.mesh.pos[i0];
 			const float u1 = b.uv[i1][0] - b.uv[i0][0], v1 = b.uv[i1][1] - b.uv[i0][1];
 			const float u2 = b.uv[i2][0] - b.uv[i0][0], v2 = b.uv[i2][1] - b.uv[i0][1];
 			const float det = u1 * v2 - u2 * v1;
-			if (std::fabs(det) < 1e-12f) return;
+			if (std::fabs(det) < 1e-12f) return true;
 			const V3 T = (e1 * v2 - e2 * v1) * (1.f / det), B = (e2 * u1 - e1 * u2) * (1.f / det);   // dP/du, dP/dv
 			const float tt = dot(T, T), tb = dot(T, B), bbv = dot(B, B), g = tt * bbv - tb * tb;
-			if (g < 1e-12f) return;
+			if (g < 1e-12f) return true;
 			auto toUV = [&](const V3& w) {
 				const float a = dot(w, T), c = dot(w, B);
 				return std::array<float, 2>{ (a * bbv - c * tb) / g, (c * tt - a * tb) / g };
@@ -2821,15 +2833,25 @@ namespace RB::Bodies
 				sh->dx0 = std::min(sh->dx0, x0); sh->dy0 = std::min(sh->dy0, y0);
 				sh->dx1 = std::max(sh->dx1, x1); sh->dy1 = std::max(sh->dy1, y1);
 			};
-			stamp(uvc, r, e);
-			// satellites thrown ahead along the flight
-			const int sats = 1 + int(b.rng() * 4.f * std::min(e, 2.f));
+			if (sp.stage == 0) {
+				stamp(uvc, r, e);
+				sp.stage = 1;
+			}
+			// satellites thrown ahead along the flight (their numbers from the splat's own seed: the same pattern
+			// whichever frame paints them)
+			Rng rr;
+			rr.s = sp.seed ? sp.seed : 0x9E3779B1u;
+			const int sats = 1 + int(rr() * 4.f * std::min(e, 2.f));
 			for (int i = 0; i < sats; ++i) {
-				const V3 off = along * (r * (1.6f + b.rng() * 1.6f) * std::sqrt(e)) + side * ((b.rng() - 0.5f) * r * 1.2f);
+				const float f0 = rr(), f1 = rr(), f2 = rr();
+				if (i + 1 < sp.stage) continue;   // painted in an earlier frame
+				if (std::chrono::steady_clock::now() > a_until) { sp.stage = std::uint8_t(i + 1); return false; }
+				const V3 off = along * (r * (1.6f + f0 * 1.6f) * std::sqrt(e)) + side * ((f1 - 0.5f) * r * 1.2f);
 				const auto o = toUV(off);
-				stamp({ uvc[0] + o[0], uvc[1] + o[1] }, r * (0.2f + b.rng() * 0.25f), std::max(1.f, e * 0.6f));
+				stamp({ uvc[0] + o[0], uvc[1] + o[1] }, r * (0.2f + f2 * 0.25f), std::max(1.f, e * 0.6f));
 			}
 			++b.stat[5];
+			return true;
 		}
 
 		void SpawnDrops(const V3& at, const V3& n, const V3& attack, int count, const void* skip, Rng& rng, int kind)
@@ -6933,11 +6955,12 @@ namespace RB::Bodies
 				Body& b = *want[(n + turn) % want.size()];
 				if (!PoseBones(b)) continue;
 				std::size_t done = 0;
+				const auto until = tp0 + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double, std::milli>(budget));
 				while (done < b.pendingSplats.size()) {
-					const auto& sp = b.pendingSplats[done++];
-					if (sp.tri < 0 || std::size_t(sp.tri) * 3 + 2 >= b.mesh.idx.size()) continue;
+					auto& sp = b.pendingSplats[done];
+					if (sp.tri < 0 || std::size_t(sp.tri) * 3 + 2 >= b.mesh.idx.size()) { ++done; continue; }
 					PoseTri(b, sp.tri);   // (a splat only looks at its own triangle)
-					PaintSplatNow(b, sp.tri, sp.bc, sp.vel, sp.r, sp.kind);
+					if (PaintSplatNow(b, sp, until)) ++done;   // (not finished: its next stamp waits for the next frame)
 					spent = elapsed();
 					if (spent > budget) break;
 				}
