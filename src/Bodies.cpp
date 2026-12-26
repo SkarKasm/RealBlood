@@ -882,6 +882,7 @@ namespace RB::Bodies
 			if (L < 0.2f)
 				return;
 			const V3 side = norm(cross(n, along));
+			if (!g_addDecal.address()) return;   // (1.5.97: the decal hook isn't there)
 			DecalData d = b.tmpl;
 			const V3  mid = (p0 + p1) * 0.5f;
 			d.at<V3>(kOrigin) = mid + n * 2.f;
@@ -957,9 +958,13 @@ namespace RB::Bodies
 		void ConstructAlpha(RE::NiAlphaProperty* a)
 		{
 			using ctor_t = void* (*)(void*);
-			static REL::Relocation<ctor_t> niPropertyCtor{ REL::ID(70524) };
 			std::memset(static_cast<void*>(a), 0, 0x38);
-			niPropertyCtor(a);
+			if (REL::Module::IsAE()) {
+				static REL::Relocation<ctor_t> niPropertyCtor{ REL::ID(70524) };   // an AE id: on 1.5.97 it is other code
+				niPropertyCtor(a);
+			}
+			// (on 1.5.97 the zeroed object stands in for the base constructor: no name, no extra data, no controllers,
+			// a reference count of 0, which is all NiProperty's constructor sets)
 			*reinterpret_cast<std::uintptr_t*>(a) = RE::VTABLE_NiAlphaProperty[0].address();
 			// blend src alpha / inv src alpha + alpha test (greater than 8)
 			*reinterpret_cast<std::uint16_t*>(reinterpret_cast<std::uint8_t*>(a) + 0x30) = 0x00ED | 0x0200 | 0x1000;
@@ -6455,7 +6460,7 @@ namespace RB::Bodies
 		}
 		WoundShader::SetParams(s.woundUnits, s.woundDepth);
 		if (s.drawCuts && REL::Module::IsAE()) CutDraw::Install();
-		if (!WoundShader::Active())
+		if (!WoundShader::Active() && REL::Module::IsAE())
 			if (auto* rd = RE::BSGraphics::Renderer::GetRendererData(); rd && rd->forwarder && rd->context)
 				WoundShader::LateHook(rd->forwarder, rd->context);
 		static HitSink sink;

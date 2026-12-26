@@ -191,7 +191,7 @@ namespace RB
 }
 
 SKSEPluginInfo(
-    .Version = REL::Version{ 0, 9, 31, 0 },
+    .Version = REL::Version{ 0, 9, 32, 0 },
     .Name = "RealBlood"sv,
     .Author = "MrSkarKasm"sv,
     .StructCompatibility = SKSE::StructCompatibility::Independent,
@@ -201,19 +201,15 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
     SKSE::Init(a_skse);
     RB::SetupLog();
-    SKSE::log::info("Real Blood 0.9.31 loading");
-    // Real Blood's runs, cuts and wound shader are hooked at addresses known only for Skyrim 1.6 (Anniversary Edition).
-    // On 1.5.97 a few of them pointed at the wrong game code and crashed the first fight, so there it stays off.
-    if (!REL::Module::IsAE()) {
-        SKSE::log::warn("Real Blood needs Skyrim 1.6 (Anniversary Edition); this game is {} - Real Blood is off",
+    SKSE::log::info("Real Blood 0.9.32 loading");
+    // Real Blood is made on Skyrim 1.6 (Anniversary Edition). On 1.5.97 it runs without the parts hooked at addresses
+    // known only for 1.6: the wound shader (wounds are flat dark), cut drawing, and the game's decal calls (no world
+    // blood, no game hit decals turned into runs). Untested on 1.5.97.
+    if (REL::Module::IsAE())
+        RB::WoundShader::InstallEarly();
+    else
+        SKSE::log::warn("Skyrim {}: running without the wound shader, cut drawing and world blood (1.6 only for now)",
             REL::Module::get().version().string());
-        SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
-            if (a_msg->type == SKSE::MessagingInterface::kDataLoaded)
-                RE::DebugMessageBox("Real Blood needs Skyrim 1.6 (Anniversary Edition). It is turned off on this version of the game.");
-        });
-        return true;
-    }
-    RB::WoundShader::InstallEarly();
     RB::InstallHooks();
     SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
         if (a_msg->type == SKSE::MessagingInterface::kDataLoaded) { RB::OnDataLoaded(); RB::Bodies::InstallHitSources(); }
