@@ -201,8 +201,19 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
     SKSE::Init(a_skse);
     RB::SetupLog();
-    RB::WoundShader::InstallEarly();
     SKSE::log::info("Real Blood 0.9.31 loading");
+    // Real Blood's runs, cuts and wound shader are hooked at addresses known only for Skyrim 1.6 (Anniversary Edition).
+    // On 1.5.97 a few of them pointed at the wrong game code and crashed the first fight, so there it stays off.
+    if (!REL::Module::IsAE()) {
+        SKSE::log::warn("Real Blood needs Skyrim 1.6 (Anniversary Edition); this game is {} - Real Blood is off",
+            REL::Module::get().version().string());
+        SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
+            if (a_msg->type == SKSE::MessagingInterface::kDataLoaded)
+                RE::DebugMessageBox("Real Blood needs Skyrim 1.6 (Anniversary Edition). It is turned off on this version of the game.");
+        });
+        return true;
+    }
+    RB::WoundShader::InstallEarly();
     RB::InstallHooks();
     SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
         if (a_msg->type == SKSE::MessagingInterface::kDataLoaded) { RB::OnDataLoaded(); RB::Bodies::InstallHitSources(); }
