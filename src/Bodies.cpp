@@ -1014,15 +1014,95 @@ namespace RB::Bodies
 			*(reinterpret_cast<std::uint8_t*>(a) + 0x32) = 8;
 		}
 
+		// a 1024x1024 RGBA buffer filled with one colour (a 32-bit fill: the byte loops cost about 4 ms a buffer)
+		void FillRGBA(std::vector<std::uint8_t>& a_buf, std::uint8_t r, std::uint8_t g, std::uint8_t b, std::uint8_t a)
+		{
+			a_buf.resize(std::size_t(kSheetN) * kSheetN * 4);
+			const std::uint32_t px = std::uint32_t(r) | std::uint32_t(g) << 8 | std::uint32_t(b) << 16 | std::uint32_t(a) << 24;
+			std::fill_n(reinterpret_cast<std::uint32_t*>(a_buf.data()), std::size_t(kSheetN) * kSheetN, px);
+		}
+
+		bool MakeSheetTexture(const std::uint8_t* init, REX::W32::ID3D11Texture2D*& tex, REX::W32::ID3D11ShaderResourceView*& srv)
+		{
+			auto* dev = RE::BSGraphics::Renderer::GetDevice();
+			if (!dev) return false;
+			REX::W32::D3D11_TEXTURE2D_DESC td{};
+			td.width = td.height = kSheetN;
+			td.mipLevels = 1;
+			td.arraySize = 1;
+			td.format = REX::W32::DXGI_FORMAT_R8G8B8A8_UNORM;
+			td.sampleDesc.count = 1;
+			td.usage = REX::W32::D3D11_USAGE_DEFAULT;
+			td.bindFlags = REX::W32::D3D11_BIND_SHADER_RESOURCE;
+			REX::W32::D3D11_SUBRESOURCE_DATA sd{};
+			sd.sysMem = init;
+			sd.sysMemPitch = kSheetN * 4;
+			if (dev->CreateTexture2D(&td, &sd, &tex) < 0 || !tex) return false;
+			if (dev->CreateShaderResourceView(tex, nullptr, &srv) < 0 || !srv) return false;
+			return true;
+		}
+
+		// Blood layers made ahead, in frames with time to spare: a buffer filled and its texture made from it. Each is
+		// fresh, never used by a layer before, so a layer that takes one starts exactly as a new one would.
+		struct TexStock
+		{
+			std::vector<std::uint8_t>           buf;
+			REX::W32::ID3D11Texture2D*          tex = nullptr;
+			REX::W32::ID3D11ShaderResourceView* srv = nullptr;
+		};
+		std::vector<TexStock> g_maskStock;   // red blood masks (kRed, clear)
+		std::vector<TexStock> g_nrmStock;    // flat wound normal maps
+		bool TakeStock(std::vector<TexStock>& a_stock, std::vector<std::uint8_t>& buf, REX::W32::ID3D11Texture2D*& tex, REX::W32::ID3D11ShaderResourceView*& srv)
+		{
+			if (a_stock.empty()) return false;
+			auto& t = a_stock.back();
+			buf = std::move(t.buf);
+			tex = t.tex;
+			srv = t.srv;
+			a_stock.pop_back();
+			return true;
+		}
+		void FillStock()
+		{
+			if (FrameLeft() < 4.0) return;   // one a frame, only with time to spare
+			TexStock t;
+			std::vector<TexStock>* to = nullptr;
+			if (g_maskStock.size() < 2 && !s.sheetDebugFill) {
+				FillRGBA(t.buf, kLook[kRed].r, kLook[kRed].g, kLook[kRed].b, 0);
+				to = &g_maskStock;
+			} else if (s.woundDepth && g_nrmStock.size() < 2) {
+				FillRGBA(t.buf, 128, 128, 255, 110);
+				to = &g_nrmStock;
+			} else
+				return;
+			if (MakeSheetTexture(t.buf.data(), t.tex, t.srv)) to->push_back(std::move(t));
+			else {
+				if (t.srv) t.srv->Release();
+				if (t.tex) t.tex->Release();
+			}
+		}
+
 		// load a placeholder texture through the engine and swap its GPU texture for one of ours
+		// (a_made: tex and srv are already made, from the stock)
 		bool SwapInTexture(const char* path, const std::uint8_t* init, RE::NiPointer<RE::NiTexture>& holder,
-			REX::W32::ID3D11Texture2D*& tex, REX::W32::ID3D11ShaderResourceView*& srv)
+			REX::W32::ID3D11Texture2D*& tex, REX::W32::ID3D11ShaderResourceView*& srv, bool a_made = false)
 		{
 			RE::BSShaderManager::GetTexture(path, true, holder, false);
 			auto* st = holder ? netimmerse_cast<RE::NiSourceTexture*>(holder.get()) : nullptr;
 			auto* rtex = st ? reinterpret_cast<RE::NiTexture::RendererData*>(st->rendererTexture) : nullptr;
 			auto* dev = RE::BSGraphics::Renderer::GetDevice();
 			if (!rtex || !dev) return false;
+			if (a_made && tex && srv) {
+				if (rtex->resourceView) reinterpret_cast<REX::W32::ID3D11ShaderResourceView*>(rtex->resourceView)->Release();
+				if (rtex->texture) reinterpret_cast<REX::W32::ID3D11Texture2D*>(rtex->texture)->Release();
+				tex->AddRef();
+				srv->AddRef();
+				rtex->texture = reinterpret_cast<decltype(rtex->texture)>(tex);
+				rtex->resourceView = reinterpret_cast<decltype(rtex->resourceView)>(srv);
+				rtex->width = kSheetN;
+				rtex->height = kSheetN;
+				return true;
+			}
 			REX::W32::D3D11_TEXTURE2D_DESC td{};
 			td.width = td.height = kSheetN;
 			td.mipLevels = 1;
@@ -1054,8 +1134,8 @@ namespace RB::Bodies
 		// the wound depth buffer (alpha = depth), dark wound colour underneath
 		void AllocWoundDepth(Sheet& sh)
 		{
-			sh.wnd.assign(std::size_t(kSheetN) * kSheetN * 4, 0);
-			for (std::size_t i = 0; i < sh.wnd.size(); i += 4) { for (int c = 0; c < 3; ++c) sh.wnd[i + c] = kLook[sh.kind].wound[c]; }
+			const auto& w = kLook[sh.kind].wound;
+			FillRGBA(sh.wnd, std::uint8_t(w[0]), std::uint8_t(w[1]), std::uint8_t(w[2]), 0);
 		}
 
 		void CreateWoundLayer(Body& b, Sheet& sh, RE::BSLightingShaderProperty* srcProp, RE::BSLightingShaderMaterialBase* srcMat)
@@ -1200,27 +1280,16 @@ namespace RB::Bodies
 			auto* dev = RE::BSGraphics::Renderer::GetDevice();
 			if (!dev)
 				return false;
+			using SClock = std::chrono::steady_clock;
+			const auto tS0 = SClock::now();
 			auto sh = std::make_unique<Sheet>();
 			sh->kind = b.kind;
-			sh->rgba.assign(std::size_t(kSheetN) * kSheetN * 4, 0);
-			for (std::size_t i = 0; i < sh->rgba.size(); i += 4) {
-				sh->rgba[i] = s.sheetDebugFill ? 255 : kLook[b.kind].r; sh->rgba[i + 1] = kLook[b.kind].g; sh->rgba[i + 2] = kLook[b.kind].b; sh->rgba[i + 3] = s.sheetDebugFill ? 255 : 0;
+			const bool stocked = b.kind == kRed && !s.sheetDebugFill && TakeStock(g_maskStock, sh->rgba, sh->tex, sh->srv);
+			if (!stocked) {
+				FillRGBA(sh->rgba, s.sheetDebugFill ? 255 : kLook[b.kind].r, kLook[b.kind].g, kLook[b.kind].b, s.sheetDebugFill ? 255 : 0);
+				if (!MakeSheetTexture(sh->rgba.data(), sh->tex, sh->srv))
+					return false;
 			}
-			REX::W32::D3D11_TEXTURE2D_DESC td{};
-			td.width = td.height = kSheetN;
-			td.mipLevels = 1;
-			td.arraySize = 1;
-			td.format = REX::W32::DXGI_FORMAT_R8G8B8A8_UNORM;
-			td.sampleDesc.count = 1;
-			td.usage = REX::W32::D3D11_USAGE_DEFAULT;
-			td.bindFlags = REX::W32::D3D11_BIND_SHADER_RESOURCE;
-			REX::W32::D3D11_SUBRESOURCE_DATA init{};
-			init.sysMem = sh->rgba.data();
-			init.sysMemPitch = kSheetN * 4;
-			if (dev->CreateTexture2D(&td, &init, &sh->tex) < 0 || !sh->tex)
-				return false;
-			if (dev->CreateShaderResourceView(sh->tex, nullptr, &sh->srv) < 0 || !sh->srv)
-				return false;
 			// hand our texture to the engine texture (it keeps its own reference)
 			if (rtex->resourceView) reinterpret_cast<REX::W32::ID3D11ShaderResourceView*>(rtex->resourceView)->Release();
 			if (rtex->texture) reinterpret_cast<REX::W32::ID3D11Texture2D*>(rtex->texture)->Release();
@@ -1235,12 +1304,14 @@ namespace RB::Bodies
 			char npath[96];
 			std::snprintf(npath, sizeof(npath), "textures\\RealBlood\\Masks\\n%02d.dds", slot);
 			bool ownNormal = false;
+			bool nStocked = false;
 			if (s.woundDepth) {
-				sh->nrm.assign(std::size_t(kSheetN) * kSheetN * 4, 0);
-				for (std::size_t i = 0; i < sh->nrm.size(); i += 4) { sh->nrm[i] = 128; sh->nrm[i + 1] = 128; sh->nrm[i + 2] = 255; sh->nrm[i + 3] = 110; }
-				ownNormal = SwapInTexture(npath, sh->nrm.data(), sh->nholder, sh->ntex, sh->nsrv);
+				nStocked = TakeStock(g_nrmStock, sh->nrm, sh->ntex, sh->nsrv);
+				if (!nStocked) FillRGBA(sh->nrm, 128, 128, 255, 110);
+				ownNormal = SwapInTexture(npath, sh->nrm.data(), sh->nholder, sh->ntex, sh->nsrv, nStocked);
 				if (!ownNormal) { sh->nrm.clear(); Dbg("sheet: no wound-depth normal map (placeholder {} missing?)", npath); }
 			}
+			const auto tS1 = SClock::now();
 
 			// 2) the copy of the body piece
 			auto* cloneObj = src->Clone();
@@ -1318,8 +1389,16 @@ namespace RB::Bodies
 			clone->Update(ud);
 			sh->overlay = keep;
 			sh->dyn = dyn;
-			if (s.woundDepth) AllocWoundDepth(*sh);   // (the wound layer itself: EnsureWoundLayer, once a wound has depth)
+			// (the wound depth buffer is made by WoundPixel, when a wound first gets depth; the wound layer itself by
+			// EnsureWoundLayer)
 			g_slotUsed[slot] = true;
+			{
+				const auto tS2 = SClock::now();
+				const double tex = std::chrono::duration<double, std::milli>(tS1 - tS0).count(), cpy = std::chrono::duration<double, std::milli>(tS2 - tS1).count();
+				if (tex + cpy > 2.0)
+					spdlog::info("perf: blood layer for '{}' took {:.1f} ms (buffers and textures {:.1f}{}, copy of the piece {:.1f})",
+						src->name.c_str(), tex + cpy, tex, stocked ? ", made ahead" : "", cpy);
+			}
 			b.sheet = std::move(sh);
 			Dbg("sheet: red layer laid over '{}' (mask slot {})", src->name.c_str(), slot);
 			{
@@ -1364,7 +1443,11 @@ namespace RB::Bodies
 		// write wound depth (0..1 of the full depth) into the wound layer
 		void WoundPixel(Sheet& sh, int x, int y, float depth)
 		{
-			if (sh.wnd.empty()) return;
+			if (sh.wnd.empty()) {
+				// made when a wound first gets depth, not with every blood layer (a 4 MB buffer most layers never used)
+				if (!s.woundDepth || sh.woundTried || depth * 255.f < 1.f) return;
+				AllocWoundDepth(sh);
+			}
 			auto* q = &sh.wnd[(std::size_t(y) * kSheetN + x) * 4];
 			const auto v = std::uint8_t(std::clamp(depth, 0.f, 1.f) * 255.f);
 			if (v <= q[3]) return;
@@ -6794,6 +6877,8 @@ namespace RB::Bodies
 		g_prof.Mark("world");
 		StepReadAhead();
 		g_prof.Mark("read ahead");
+		FillStock();
+		g_prof.Mark("layers ahead");
 		for (auto& fh : g_faceHits) {
 			Body* b = fh.head && fh.head->parent ? GetBody(fh.head.get()) : nullptr;
 			if (!b || !Pose(*b)) { Dbg("face: head not usable"); continue; }
