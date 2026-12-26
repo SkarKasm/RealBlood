@@ -252,6 +252,14 @@ namespace RB::Bodies
 		// still does at least one item, so nothing waits for ever).
 		std::chrono::steady_clock::time_point         g_frameT0 = std::chrono::steady_clock::now();
 		double FrameLeft() { return s.frameBudgetMs - std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - g_frameT0).count(); }
+		// time spent in the game's calls into Real Blood between updates (decal hooks, hits, arrows): the profiler
+		// adds it to the frame it fell in
+		std::atomic<std::int64_t> g_hookUs{ 0 };
+		struct HookTimer
+		{
+			std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+			~HookTimer() { g_hookUs += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count(); }
+		};
 		V3                                            g_lastWound{};
 		float                                         g_lastWoundTime = -100.f;
 
@@ -3843,6 +3851,7 @@ namespace RB::Bodies
 		{
 			static std::int32_t thunk(RE::BGSDecalManager* a_mgr, DecalData* a_data, bool a_flag)
 			{
+				HookTimer ht;
 				bool blood = false;
 				// blood restored from a save comes through here too, with its place given in the object's own space
 				const bool restored = a_data && a_data->at<std::uint8_t>(0xBE) != 0;
@@ -3919,6 +3928,7 @@ namespace RB::Bodies
 		{
 			static bool thunk(RE::BGSDecalManager* a_mgr, DecalData* a_data)
 			{
+				HookTimer ht;
 				if (a_data && s.enable && s.ownHits && s.hideEngineBlood) {
 					// Real Blood draws all blood on people itself: other blood decals on bodies are dropped
 					auto* ts = a_data->at<const RE::BGSTextureSet*>(kTexSet);
@@ -4065,6 +4075,7 @@ namespace RB::Bodies
 			static void thunk(RE::Projectile* a_this, RE::TESObjectREFR* a_ref, const RE::NiPoint3& a_loc, const RE::NiPoint3& a_vel,
 				RE::hkpCollidable* a_col, std::int32_t a_6, std::uint32_t a_7)
 			{
+				HookTimer ht;
 				// the arrow's own flight, read before the game stops it
 				V3 flight{};
 				RE::ObjectRefHandle shooter;
@@ -6354,6 +6365,7 @@ namespace RB::Bodies
 		{
 			RE::BSEventNotifyControl ProcessEvent(const RE::TESHitEvent* e, RE::BSTEventSource<RE::TESHitEvent>*) override
 			{
+				HookTimer ht;
 				if (!e || !e->target || !e->target->As<RE::Actor>() || !s.enable)
 					return RE::BSEventNotifyControl::kContinue;
 				if (e->flags.any(RE::TESHitEvent::Flag::kHitBlocked))
@@ -6475,6 +6487,7 @@ namespace RB::Bodies
 		auto* api = reinterpret_cast<PRECISION_API::IVPrecision4*>(PRECISION_API::RequestPluginAPI(PRECISION_API::InterfaceVersion::V4));
 		if (!api) { spdlog::info("hits: Precision not found - no blade contact points"); return; }
 		const auto res = api->AddPostHitCallback(SKSE::GetPluginHandle(), [](const PRECISION_API::PrecisionHitData& h, const RE::HitData& hd) {
+			HookTimer ht;
 			if (!h.target || !h.target->As<RE::Actor>()) return;
 			if (hd.weapon && (!hd.weapon->IsMelee() || hd.weapon->GetWeaponType() == RE::WEAPON_TYPE::kHandToHandMelee)) return;
 			std::scoped_lock l(g_bladeLock);
@@ -6562,25 +6575,43 @@ namespace RB::Bodies
 				else if (n < 24) { name[n] = nm; ms[n] = d; ++n; }
 				t = now;
 			}
+			// A frame's length is only known at the next update's start, and it held the update before: so a slow frame is
+			// printed with that previous update's Real Blood time and breakdown, plus the game's calls into Real Blood
+			// (hooks) in between.
+			double      prevRB = 0;
+			std::string prevBr;
+			std::size_t prevBodies = 0;
+			int         skipped = 0;
 			void Finish(float dt)
 			{
 				const auto now = Clock::now();
 				const double rb = std::chrono::duration<double, std::milli>(now - start).count();
 				const double frame = haveLast ? std::chrono::duration<double, std::milli>(start - lastFrame).count() : 0.0;
+				const double hooks = double(g_hookUs.exchange(0)) / 1000.0;
 				lastFrame = start;
+				const bool had = haveLast;
 				haveLast = true;
 				++frames; sumRB += rb; maxRB = std::max(maxRB, rb); sumFrame += frame; maxFrame = std::max(maxFrame, frame);
 				if (frame > 40.0) ++slow;
-				if ((frame > 40.0 || rb > 6.0) && logged < 60) {   // (at most 60 lines in each 30 s window)
-					++logged;
-					std::string br;
-					for (int i = 0; i < n; ++i) if (ms[i] >= 0.5) br += fmt::format(" {} {:.1f}", name[i], ms[i]);
-					spdlog::info("perf: frame {:.0f} ms, Real Blood {:.1f} ms ({} bodies){}", frame, rb, g_bodies.size(), br.empty() ? "" : ":" + br);
+				// the frame just measured ran the previous update (prevRB) and the hooks since
+				const double held = prevRB + hooks;
+				if (had && (frame > 20.0 || held > 6.0)) {
+					if (frame > 40.0 || logged < 60) {   // (frames over 40 ms always; the rest at most 60 lines each 30 s)
+						++logged;
+						spdlog::info("perf: frame {:.0f} ms, Real Blood {:.1f} ms ({} bodies):{}{}", frame, held, prevBodies, prevBr,
+							hooks >= 0.5 ? fmt::format(" hooks {:.1f}", hooks) : "");
+					} else
+						++skipped;
 				}
+				prevRB = rb;
+				prevBodies = g_bodies.size();
+				prevBr.clear();
+				for (int i = 0; i < n; ++i) if (ms[i] >= 0.5) prevBr += fmt::format(" {} {:.1f}", name[i], ms[i]);
 				since += dt;
 				if (since >= 30.f && frames) {
-					spdlog::info("perf: last {:.0f} s: {} frames, average {:.1f} ms (worst {:.0f}), {} over 40 ms; Real Blood average {:.2f} ms, worst {:.1f} ms",
-						since, frames, sumFrame / frames, maxFrame, slow, sumRB / frames, maxRB);
+					spdlog::info("perf: last {:.0f} s: {} frames, average {:.1f} ms (worst {:.0f}), {} over 40 ms; Real Blood average {:.2f} ms, worst {:.1f} ms{}",
+						since, frames, sumFrame / frames, maxFrame, slow, sumRB / frames, maxRB,
+						skipped ? fmt::format("; {} slow-frame lines left out", skipped) : "");
 					std::size_t layers = 0, wounds = 0, queued = 0;
 					for (auto& [k, bp] : g_bodies) {
 						if (bp->sheet) { ++layers; if (bp->sheet->wover) ++wounds; }
@@ -6590,7 +6621,7 @@ namespace RB::Bodies
 					spdlog::info("perf: drawn now: {} blood layers ({} kept from quiet pieces), {} wound layers, {} drops, {} bodies simulated, {} splats waiting",
 						layers, g_frozen.size(), wounds, g_drops.size(), g_bodies.size(), queued);
 					since = 0.f; frames = slow = 0; sumRB = maxRB = maxFrame = sumFrame = 0;
-					logged = 0;
+					logged = skipped = 0;
 				}
 			}
 		} g_prof;
