@@ -1238,6 +1238,30 @@ namespace RB::Bodies
 			FillRGBA(sh.wnd, std::uint8_t(w[0]), std::uint8_t(w[1]), std::uint8_t(w[2]), 0);
 		}
 
+		// pieces a blood layer must never be laid over. The layer starts as the engine's own copy of the piece, and
+		// copying a glow-map piece (Storm and Flame Atronachs, glowing armour) can call an empty function in the
+		// engine and crash the game (a player's report on 0.9.29: RIP 0 inside the copy, a Storm Atronach nearby).
+		// Landscape, trees, LOD, eyes and clouds are not body pieces at all. These keep the plain decals.
+		bool LayerSafe(RE::BSTriShape* src, RE::BSLightingShaderProperty* prop, RE::BSLightingShaderMaterialBase* mat)
+		{
+			using Ft = RE::BSShaderMaterial::Feature;
+			const auto f = mat->GetFeature();
+			const char* why = nullptr;
+			switch (f) {
+			case Ft::kGlowMap: why = "it has a glow map"; break;
+			case Ft::kMultiTexLand: case Ft::kLODLand: case Ft::kMultilayerParallax: case Ft::kTreeAnim:
+			case Ft::kMultiIndexTriShapeSnow: case Ft::kLODObjectsHD: case Ft::kEye: case Ft::kCloud:
+			case Ft::kLODLandNoise: case Ft::kMultiTexLandLODBlend: case Ft::kUnknown: case Ft::kNone:
+				why = "its material is not a body or clothing one"; break;
+			default: break;
+			}
+			if (!why && prop->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kGlowMap))
+				why = "it has a glow map";
+			if (!why) return true;
+			Dbg("sheet: no blood layer on '{}' - {} (material feature {})", src->name.c_str() ? src->name.c_str() : "?", why, int(f));
+			return false;
+		}
+
 		void CreateWoundLayer(Body& b, Sheet& sh, RE::BSLightingShaderProperty* srcProp, RE::BSLightingShaderMaterialBase* srcMat)
 		{
 			auto* src = b.geom.get();
@@ -1312,7 +1336,7 @@ namespace RB::Bodies
 			if (!sh || sh->wover || sh->woundTried || sh->wnd.empty() || sh->wx1 < sh->wx0 || !b.geom) return;
 			auto* srcProp = netimmerse_cast<RE::BSLightingShaderProperty*>(b.geom->GetGeometryRuntimeData().properties[RE::BSGeometry::States::kEffect].get());
 			auto* srcMat = srcProp ? static_cast<RE::BSLightingShaderMaterialBase*>(srcProp->material) : nullptr;
-			if (!srcProp || !srcMat) { sh->woundTried = true; return; }
+			if (!srcProp || !srcMat || !LayerSafe(b.geom.get(), srcProp, srcMat)) { sh->woundTried = true; return; }
 			CreateWoundLayer(b, *sh, srcProp, srcMat);
 		}
 
@@ -1363,7 +1387,7 @@ namespace RB::Bodies
 			auto& srd = src->GetGeometryRuntimeData();
 			auto* srcProp = netimmerse_cast<RE::BSLightingShaderProperty*>(srd.properties[RE::BSGeometry::States::kEffect].get());
 			auto* srcMat = srcProp ? static_cast<RE::BSLightingShaderMaterialBase*>(srcProp->material) : nullptr;
-			if (!srcProp || !srcMat)
+			if (!srcProp || !srcMat || !LayerSafe(src, srcProp, srcMat))
 				return false;
 
 			// 1) the mask texture: an engine texture loaded from a placeholder file of our own, whose GPU
