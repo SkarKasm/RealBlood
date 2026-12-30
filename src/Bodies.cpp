@@ -3413,6 +3413,16 @@ namespace RB::Bodies
 			float     t = 0.f;
 		};
 		std::unordered_map<std::uint32_t, BodyWounds> g_bodyWounds;   // by actor FormID
+		// by victim: the last blow from a weapon or an arrow. Someone who dies of one gets a pool under them even when
+		// no wound was read on their pieces: a person in armour is many pieces, and with the room for bleeding pieces
+		// (uMaxBodies) taken by them or by others in the fight, their wounds were not noted and they got no pool
+		// (0.9.41: few or no pools under humans, elves and beastfolk, while creatures, one or two pieces, had them)
+		std::unordered_map<std::uint32_t, float> g_weaponHitAt;
+		void NoteWeaponHit(std::uint32_t a_id)
+		{
+			if (g_weaponHitAt.size() > 512) g_weaponHitAt.clear();
+			g_weaponHitAt[a_id] = g_time;
+		}
 		void NoteWound(RE::BSTriShape* tri, const V3& at)
 		{
 			auto* ref = tri->GetUserData();
@@ -3497,12 +3507,17 @@ namespace RB::Bodies
 		{
 			std::scoped_lock l(g_lock);
 			static std::unordered_set<const void*> failed;
-			if (failed.contains(tri))
+			// (a hit decal from the game is a real wound even when its piece can't be read here: noted for the pool)
+			if (failed.contains(tri)) {
+				if (d) NoteWound(tri, o);
 				return false;
+			}
 			auto it = g_bodies.find(tri);
 			if (it == g_bodies.end()) {
-				if (g_bodies.size() >= s.maxBodies)
+				if (g_bodies.size() >= s.maxBodies) {
+					if (d) NoteWound(tri, o);
 					return false;
+				}
 				auto b = std::make_unique<Body>();
 				b->geom = RE::NiPointer<RE::BSTriShape>(tri);
 				b->rng.s = 0x9E3779B1u ^ std::uint32_t(reinterpret_cast<std::uintptr_t>(tri));
@@ -3510,6 +3525,7 @@ namespace RB::Bodies
 					if (failed.size() > 2000) failed.clear();
 					failed.insert(tri);
 					Dbg("body '{}' not usable for runs", tri->name.c_str());
+					if (d) NoteWound(tri, o);
 					return false;
 				}
 				it = g_bodies.emplace(tri, std::move(b)).first;
@@ -6407,6 +6423,8 @@ namespace RB::Bodies
 			float                         next = 0.f;
 			V3                            lastAt{};
 			int                           still = 0;
+			int                           drift = 0;       // checks in a row it moved less than 6 units (a corpse that keeps twitching)
+			float                         born = 0.f;
 			bool                          on = false;      // it has a place on the ground
 			V3                            pos{}, n{}, along{};
 			float                         t0 = 0.f, drawn = 0.f, squash = 1.f;
@@ -6437,6 +6455,7 @@ namespace RB::Bodies
 			p.kind = KindOf(a);
 			p.maxR = std::min(R * (0.88f + g_stumpRng() * 0.24f), kStumpPoolMaxR) * s.stumpPoolSize * s.stainScale;
 			p.until = g_time + 90.f;
+			p.born = g_time;
 			g_stumpPools.push_back(std::move(p));
 		}
 
@@ -6533,6 +6552,7 @@ namespace RB::Bodies
 			p.kind = KindOf(a);
 			p.maxR = std::min(R * (0.9f + g_stumpRng() * 0.2f), kStumpPoolMaxR) * s.stumpPoolSize * s.stainScale;
 			p.until = g_time + 90.f;
+			p.born = g_time;
 			g_stumpPools.push_back(std::move(p));
 		}
 
@@ -6543,6 +6563,19 @@ namespace RB::Bodies
 			static float next = 0.f;
 			if (g_time < next || !s.pools || s.stumpPoolSize <= 0.f) return;
 			next = g_time + 0.5f;
+			// killed by a weapon or an arrow with no wound noted on them: a record of its own, the pool under the middle
+			for (auto it = g_weaponHitAt.begin(); it != g_weaponHitAt.end();) {
+				if (g_time - it->second > 60.f || g_time < it->second) { it = g_weaponHitAt.erase(it); continue; }
+				if (g_time - it->second < 20.f && !g_bodyWounds.contains(it->first)) {
+					auto* a = RE::TESForm::LookupByID<RE::Actor>(it->first);
+					if (a && a->IsDead() && a->Get3D(false)) {
+						if (g_bodyWounds.size() > 256) g_bodyWounds.clear();
+						g_bodyWounds[it->first].t = g_time;
+						spdlog::info("body pool: {} died of a blow that left no wound noted here - the pool goes under the middle of the body", a->GetName());
+					}
+				}
+				++it;
+			}
 			for (auto it = g_bodyWounds.begin(); it != g_bodyWounds.end();) {
 				auto& b = it->second;
 				auto* a = RE::TESForm::LookupByID<RE::Actor>(it->first);
@@ -6573,9 +6606,25 @@ namespace RB::Bodies
 		bool GroundUnder(V3 from, float down, WorldHitInfo& h)
 		{
 			const V3 end = from - V3{ 0, 0, down };
-			for (int i = 0; i < 4 && from.z > end.z + 0.5f; ++i) {
+			// (a person in armour lying down is many overlapping parts, often with their dropped weapon, shield or the
+			// arrows that killed them under or beside them: four steps were too few, and a loose sword was taken for the
+			// floor, the pool then finding no ground within reach of it and never showing)
+			for (int i = 0; i < 10 && from.z > end.z + 0.5f; ++i) {
 				if (!WorldHit(from, end, h)) return false;
-				if (!(h.ref && h.ref->As<RE::Actor>())) return h.n.z > 0.6f;
+				bool past = false;
+				if (h.ref) {
+					if (h.ref->As<RE::Actor>()) past = true;
+					else if (auto* base = h.ref->GetBaseObject()) {
+						const auto ft = base->GetFormType();
+						past = ft == RE::FormType::Weapon || ft == RE::FormType::Armor || ft == RE::FormType::Ammo || ft == RE::FormType::Projectile ||
+						       ft == RE::FormType::Light || ft == RE::FormType::Misc || ft == RE::FormType::Ingredient || ft == RE::FormType::AlchemyItem ||
+						       ft == RE::FormType::Book || ft == RE::FormType::KeyMaster || ft == RE::FormType::SoulGem || ft == RE::FormType::Scroll;
+					}
+				} else if (h.obj) {
+					auto* u = h.obj->GetUserData();
+					past = u && u->As<RE::Actor>();
+				}
+				if (!past) return h.n.z > 0.6f;
 				from = h.p - V3{ 0, 0, 2.f };
 			}
 			return false;
@@ -6623,10 +6672,15 @@ namespace RB::Bodies
 					if (!a || whole) { p.done = true; continue; }
 					const bool have = root && (p.body ? SpotPoint(root, p.spot, at) : (p.name.empty() || (p.piece && p.piece->parent)) && StumpPoint(a.get(), p.bone, at, out, p.piece.get()));
 					if (have) {
-						p.still = len(at - p.lastAt) < 2.f ? p.still + 1 : 0;
+						const float mv = len(at - p.lastAt);
+						p.still = mv < 2.f ? p.still + 1 : 0;
+						p.drift = mv < 6.f ? p.drift + 1 : 0;
 						p.lastAt = at;
 					}
-					if (p.on && have && p.still >= 2 && len(V3{ at.x - p.pos.x, at.y - p.pos.y, 0.f }) > p.maxR + 12.f) {
+					// at rest: still for half a second, or (a ragdoll that keeps twitching, as people's often do) hardly
+					// moving for two seconds, four seconds after it fell
+					const bool settled = p.still >= 2 || (p.drift >= 8 && g_time - p.born > 4.f);
+					if (p.on && have && settled && len(V3{ at.x - p.pos.x, at.y - p.pos.y, 0.f }) > p.maxR + 12.f) {
 						// the body was moved: a pool already half grown stays as it is (it was starting again under the
 						// body each time it slid, and none ever finished); a young one moves with the body
 						if (p.drawn >= p.maxR * 0.5f) p.done = true;
@@ -6639,8 +6693,11 @@ namespace RB::Bodies
 					}
 					WorldHitInfo h;
 					if (!p.on && !p.done) {
-						if (g_time > p.until) p.done = true;
-						else if (have && p.still >= 2 && GroundUnder(at + V3{ 0, 0, 8.f }, 48.f, h)) {
+						if (g_time > p.until) {
+							p.done = true;
+							spdlog::info("{} pool: none under {} - {}", p.body ? "body" : "stump", a->GetName(),
+								!have ? "the wound's place was not found" : !settled ? "the body never came to rest" : "no floor found under it");
+						} else if (have && settled && (GroundUnder(at + V3{ 0, 0, 8.f }, 48.f, h) || GroundUnder(at + V3{ 0, 0, 30.f }, 75.f, h))) {
 							// a little out from the cut, where the blood runs to
 							p.on = true;
 							p.n = h.n;
@@ -6886,6 +6943,7 @@ namespace RB::Bodies
 				}
 				if (ranged) {
 					if (w == nullptr && !ammo) return RE::BSEventNotifyControl::kContinue;   // spells
+					NoteWeaponHit(e->target->GetFormID());
 					LateHit lh{ e->target->GetHandle(), e->cause ? e->cause->GetHandle() : RE::ObjectRefHandle{}, g_time + 0.05f, false, false };
 					lh.ranged = true;
 					lh.t0 = g_time;
@@ -6905,6 +6963,7 @@ namespace RB::Bodies
 						g_fistHits.push_back({ e->target->GetHandle(), e->flags.any(RE::TESHitEvent::Flag::kPowerAttack) });
 					return RE::BSEventNotifyControl::kContinue;
 				}
+				NoteWeaponHit(e->target->GetFormID());
 				LateHit lh{ e->target->GetHandle(), e->cause ? e->cause->GetHandle() : RE::ObjectRefHandle{}, g_time + 0.06f,
 					e->flags.any(RE::TESHitEvent::Flag::kPowerAttack), IsBladeWeapon(w) };
 				lh.t0 = g_time;
