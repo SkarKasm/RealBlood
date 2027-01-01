@@ -14,6 +14,7 @@ namespace RB::Bodies
 	// a_kind: 0 red, 1 insect, 2 Dwarven oil, 3 draugr's rotten blood
 	void SetWorldTextureSets(int a_kind, const RE::BGSTextureSet* const (&a_stains)[3], const RE::BGSTextureSet* a_pool, const RE::BGSTextureSet* a_wall);
 	void SetCutTextureSet(const RE::BGSTextureSet* a_ts);
+	bool CheckData(bool a_espLoaded);   // at data load: false when Real Blood.esp or its textures are missing (blood layers off)
 	void InstallHitSources();   // after all plugins loaded: Precision blade contacts + hit events
 	// healed scars (RealBloodAPI.h)
 	std::uint32_t TakenWounds(std::uint32_t a_actor, RealBloodAPI::Scar* a_out, std::uint32_t a_max);

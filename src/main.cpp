@@ -152,6 +152,10 @@ namespace RB
     {
         auto* dh = RE::TESDataHandler::GetSingleton();
         if (!dh) return;
+        // RealBlood.dll alone is not Real Blood: without its plugin and textures blood layers would paint bodies purple
+        if (!Bodies::CheckData(dh->LookupLoadedModByName(kPlugin) != nullptr))
+            RE::DebugMessageBox("Real Blood: Real Blood.esp or its textures are missing, so its blood layers are off. "
+                                "Install the full Real Blood download (main file), then any update over it, and enable Real Blood.esp.");
         if (auto* cut = dh->LookupForm<RE::BGSTextureSet>(kCutTXST, kPlugin)) Bodies::SetCutTextureSet(cut);
         else SKSE::log::warn("cut texture set not found");
         const RE::BGSTextureSet* prev[5]{};
@@ -204,7 +208,7 @@ extern "C" __declspec(dllexport) void          RealBlood_SetScars(std::uint32_t 
 extern "C" __declspec(dllexport) void          RealBlood_ClearScars() { RB::Bodies::ClearScars(); }
 
 SKSEPluginInfo(
-    .Version = REL::Version{ 0, 9, 41, 0 },
+    .Version = REL::Version{ 0, 9, 42, 0 },
     .Name = "RealBlood"sv,
     .Author = "MrSkarKasm"sv,
     .StructCompatibility = SKSE::StructCompatibility::Independent,
@@ -214,7 +218,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
     SKSE::Init(a_skse);
     RB::SetupLog();
-    SKSE::log::info("Real Blood 0.9.41 loading");
+    SKSE::log::info("Real Blood 0.9.42 loading");
     // Real Blood's runs, cuts and wound shader are hooked at addresses known only for Skyrim 1.6 (Anniversary Edition).
     // Without them there is little of it left, so on 1.5.97 it stays off (0.9.32 to 0.9.35 ran there without them).
     if (!REL::Module::IsAE()) {

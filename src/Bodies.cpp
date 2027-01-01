@@ -1046,6 +1046,12 @@ namespace RB::Bodies
 
 
 		std::array<bool, 48> g_slotUsed{};
+		std::unordered_map<const void*, std::string> g_placeholderOwner;   // engine texture -> the placeholder it is ours for (see PlaceholderThere)
+		void ReleasePlaceholder(const RE::NiPointer<RE::NiTexture>& a_h)
+		{
+			auto* st = a_h ? netimmerse_cast<RE::NiSourceTexture*>(a_h.get()) : nullptr;
+			if (st && st->rendererTexture) g_placeholderOwner.erase(st->rendererTexture);
+		}
 
 		struct Sheet
 		{
@@ -1092,6 +1098,9 @@ namespace RB::Bodies
 				if (wover && wover->parent)
 					wover->parent->DetachChild(wover.get());
 				if (slot >= 0) { WoundShader::SetWoundTexture(slot, nullptr); g_slotUsed[slot] = false; }
+				ReleasePlaceholder(holder);
+				ReleasePlaceholder(nholder);
+				ReleasePlaceholder(wholder);
 				if (wsrv) wsrv->Release();
 				if (wtex) wtex->Release();
 				if (srv) srv->Release();
@@ -1182,16 +1191,45 @@ namespace RB::Bodies
 			}
 		}
 
+		// ---- the placeholder files (textures\RealBlood\Masks\m00-m47, n00-n47, w00-w47.dds) ----
+		// A blood layer takes the engine's own texture for a placeholder file and puts ours in its place. When the file
+		// is missing (only RealBlood.dll was installed, or an update replaced the full download), the engine still hands
+		// back a texture, but one it shares with every other missing texture: putting ours into that turned bodies and
+		// whatever else used it purple, blue and white (0.9.40 and 0.9.41, reports on Nexus). Now the file must really be
+		// there, and no two placeholders may share the engine's texture; otherwise there is no layer (plain decals).
+		bool g_dataMissing = false;   // Real Blood.esp or its placeholder textures are not installed: no blood layers
+		std::unordered_map<std::string, bool> g_placeholderThere;
+		bool PlaceholderThere(const char* a_path)
+		{
+			auto [it, fresh] = g_placeholderThere.try_emplace(a_path, false);
+			if (fresh) {
+				RE::BSResourceNiBinaryStream f(a_path);
+				it->second = f.good();
+				if (!it->second) spdlog::warn("textures: {} is not installed - no blood layer uses it (install the full Real Blood download)", a_path);
+			}
+			return it->second;
+		}
+		// the engine texture for a placeholder is its own, not one shared with another placeholder or a missing file
+		bool OwnPlaceholder(const char* a_path, const void* a_rtex)
+		{
+			if (!a_rtex) return false;
+			auto [it, fresh] = g_placeholderOwner.try_emplace(a_rtex, a_path);
+			if (fresh || it->second == a_path) return true;
+			spdlog::warn("textures: {} came back as the same engine texture as {} (a missing file?) - no blood layer uses it", a_path, it->second);
+			return false;
+		}
+
 		// load a placeholder texture through the engine and swap its GPU texture for one of ours
 		// (a_made: tex and srv are already made, from the stock)
 		bool SwapInTexture(const char* path, const std::uint8_t* init, RE::NiPointer<RE::NiTexture>& holder,
 			REX::W32::ID3D11Texture2D*& tex, REX::W32::ID3D11ShaderResourceView*& srv, bool a_made = false)
 		{
+			if (g_dataMissing || !PlaceholderThere(path)) return false;
 			RE::BSShaderManager::GetTexture(path, true, holder, false);
 			auto* st = holder ? netimmerse_cast<RE::NiSourceTexture*>(holder.get()) : nullptr;
 			auto* rtex = st ? reinterpret_cast<RE::NiTexture::RendererData*>(st->rendererTexture) : nullptr;
 			auto* dev = RE::BSGraphics::Renderer::GetDevice();
-			if (!rtex || !dev) return false;
+			if (!rtex || !dev || !OwnPlaceholder(path, rtex)) { holder.reset(); return false; }
 			if (a_made && tex && srv) {
 				if (rtex->resourceView) reinterpret_cast<REX::W32::ID3D11ShaderResourceView*>(rtex->resourceView)->Release();
 				if (rtex->texture) reinterpret_cast<REX::W32::ID3D11Texture2D*>(rtex->texture)->Release();
@@ -1394,11 +1432,13 @@ namespace RB::Bodies
 			//    texture we swap for a 1024x1024 one we write ourselves
 			char path[96];
 			std::snprintf(path, sizeof(path), "textures\\RealBlood\\Masks\\m%02d.dds", slot);
+			if (g_dataMissing || !PlaceholderThere(path))
+				return false;
 			RE::NiPointer<RE::NiTexture> holder;
 			RE::BSShaderManager::GetTexture(path, true, holder, false);
 			auto* st = holder ? netimmerse_cast<RE::NiSourceTexture*>(holder.get()) : nullptr;
 			auto* rtex = st ? reinterpret_cast<RE::NiTexture::RendererData*>(st->rendererTexture) : nullptr;
-			if (!rtex) {
+			if (!rtex || !OwnPlaceholder(path, rtex)) {
 				Dbg("sheet: could not load placeholder {}", path);
 				return false;
 			}
@@ -7113,6 +7153,17 @@ namespace RB::Bodies
 		g_wallTS[a_kind] = a_wall;
 	}
 	void SetCutTextureSet(const RE::BGSTextureSet* a_ts) { g_cutTS = a_ts; }
+
+	// at data load: is the rest of Real Blood installed? Without it blood layers stay off (never purple bodies)
+	bool CheckData(bool a_espLoaded)
+	{
+		const bool tex = PlaceholderThere("textures\\RealBlood\\Masks\\m00.dds") && PlaceholderThere("textures\\RealBlood\\Masks\\m47.dds");
+		g_dataMissing = !a_espLoaded || !tex;
+		if (g_dataMissing)
+			spdlog::warn("Real Blood's {} {} not installed: blood layers are off. Install the full Real Blood download, then any update over it",
+				!a_espLoaded && !tex ? "plugin (Real Blood.esp) and textures" : !a_espLoaded ? "plugin (Real Blood.esp)" : "textures", !a_espLoaded && !tex ? "are" : "is");
+		return !g_dataMissing;
+	}
 
 
 	namespace
